@@ -741,18 +741,11 @@ fn handle_left_click(
         HitAction::ModalPreviewToggleCollapseAll => {
             ui.toggle_add_collapse_all();
         }
-        HitAction::ModalPreviewSelectAll => {
+        HitAction::ModalPreviewToggleSelectAll => {
             if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
+                let target = !files.iter().all(|f| f.selected);
                 for f in files.iter_mut() {
-                    f.selected = true;
-                }
-            }
-            ui.rebuild_add_tree();
-        }
-        HitAction::ModalPreviewInvert => {
-            if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
-                for f in files.iter_mut() {
-                    f.selected = !f.selected;
+                    f.selected = target;
                 }
             }
             ui.rebuild_add_tree();

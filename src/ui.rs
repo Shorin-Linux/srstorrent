@@ -204,8 +204,7 @@ pub enum HitAction {
     ModalTogglePreviewDir(Vec<usize>),
     ModalToggleDirCollapse(String),
     ModalPreviewToggleCollapseAll,
-    ModalPreviewSelectAll,
-    ModalPreviewInvert,
+    ModalPreviewToggleSelectAll,
     ModalToggleBool,
     ModalSetCloseAction(CloseAction),
     ModalConfirm,
@@ -1950,17 +1949,18 @@ impl UiState {
                         12.0,
                         theme.text_dim,
                         false,
-                        Some(box_r.w - if has_dirs { 154.0 } else { 110.0 }),
+                        Some(box_r.w - if has_dirs { 116.0 } else { 70.0 }),
                     );
 
-                    let inv_r = Rect::new(box_r.x + box_r.w - 46.0, box_r.y + 5.0, 38.0, 22.0);
-                    let all_r = Rect::new(inv_r.x - 42.0, box_r.y + 5.0, 38.0, 22.0);
+                    let all_selected = sel_count == files.len();
+                    let toggle_lbl = if all_selected { "全不选" } else { "全选" };
+                    let toggle_w = if all_selected { 50.0 } else { 38.0 };
+                    let toggle_r = Rect::new(box_r.x + box_r.w - toggle_w - 8.0, box_r.y + 5.0, toggle_w, 22.0);
                     let mut hdr_btns: Vec<(Rect, &str, HitAction)> = vec![
-                        (all_r, "全选", HitAction::ModalPreviewSelectAll),
-                        (inv_r, "反选", HitAction::ModalPreviewInvert),
+                        (toggle_r, toggle_lbl, HitAction::ModalPreviewToggleSelectAll),
                     ];
                     if has_dirs {
-                        let col_r = Rect::new(all_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
+                        let col_r = Rect::new(toggle_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
                         let col_lbl = if collapsed_dirs.len() >= *total_dir_count { "展开" } else { "折叠" };
                         hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
                     }
@@ -2612,7 +2612,7 @@ fn draw_close_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CheckState {
+pub enum CheckState {
     Unchecked,
     Partial,
     Checked,
