@@ -1,6 +1,6 @@
 # Maintainer: shorin
 pkgname=srstorrent
-pkgver=0.1.0
+pkgver=0.1.0.r1.g534d54d
 pkgrel=1
 pkgdesc='Ultra-lightweight, Wayland-native BitTorrent client'
 arch=('x86_64')
@@ -14,7 +14,7 @@ optdepends=('wl-clipboard: paste magnet links and copy links'
             'kdialog: file and folder picker dialogs instead of zenity')
 source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")
 sha256sums=('SKIP')
-options=('!debug')
+options=('!debug' '!lto')
 
 pkgver() {
   cd "$pkgname"
@@ -35,7 +35,7 @@ build() {
 check() {
   cd "$pkgname"
   export CARGO_TARGET_DIR=target
-  cargo test --frozen --release
+  cargo test --frozen
 }
 
 package() {
