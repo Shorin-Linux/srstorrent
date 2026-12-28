@@ -1,7 +1,13 @@
 [Desktop Entry]
 Name=srstorrent
+Name[zh_CN]=简易种子下载器
+Name[zh_TW]=簡易種子下載器
 GenericName=BitTorrent Client
+GenericName[zh_CN]=种子下载器
+GenericName[zh_TW]=種子下載器
 Comment=Ultra-lightweight, Wayland-native BitTorrent client
+Comment[zh_CN]=轻量的 Wayland 原生种子下载器
+Comment[zh_TW]=輕量的 Wayland 原生種子下載器
 Exec=srstorrent %U
 Icon=srstorrent
 Terminal=false
@@ -9,5 +15,5 @@ Type=Application
 Categories=Network;FileTransfer;P2P;
 MimeType=application/x-bittorrent;x-scheme-handler/magnet;
 StartupWMClass=srstorrent
-Keywords=torrent;bittorrent;magnet;download;p2p;
+Keywords=srstorrent;torrent;bittorrent;magnet;download;p2p;种子;磁力;下载;
 
