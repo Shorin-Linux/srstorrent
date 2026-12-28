@@ -33,6 +33,22 @@ pub struct TorrentFileEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct PreviewFile {
+    pub index: usize,
+    pub path: String,
+    pub len: u64,
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TorrentPreview {
+    pub seq: u64,
+    pub name: String,
+    pub files: Vec<PreviewFile>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TorrentView {
     pub id: usize,
     pub info_hash: String,
@@ -96,6 +112,7 @@ pub struct EngineSnapshot {
     pub listen_port: Option<u16>,
     pub dht_enabled: bool,
     pub status_message: Option<String>,
+    pub preview: Option<TorrentPreview>,
     pub ready: bool,
 }
 
@@ -104,7 +121,11 @@ pub enum EngineCommand {
     Add {
         target: String,
         output_folder: Option<PathBuf>,
-        paused: bool,
+        only_files: Option<Vec<usize>>,
+    },
+    Inspect {
+        seq: u64,
+        target: String,
     },
     Pause(usize),
     Resume(usize),
@@ -117,6 +138,9 @@ pub enum EngineCommand {
     ToggleFile {
         id: usize,
         file_index: usize,
+    },
+    SelectAllFiles {
+        id: usize,
     },
     SetRateLimits {
         download_bps: Option<NonZeroU32>,
@@ -227,17 +251,30 @@ impl EngineHandle {
                                         let _ = tokio::time::timeout(Duration::from_millis(350), session.stop()).await;
                                         break;
                                     }
-                                    EngineCommand::Add { target, output_folder, paused } => {
+                                    EngineCommand::Add { target, output_folder, only_files } => {
                                         let msg = handle_add(
                                             &session,
                                             &cfg_clone.download_dir,
                                             &target,
                                             output_folder.as_deref(),
-                                            paused,
+                                            only_files,
                                         )
                                         .await;
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, msg);
                                         signal_fd(wake_raw_fd);
+                                    }
+                                    EngineCommand::Inspect { seq, target } => {
+                                        let sess = session.clone();
+                                        let snap_arc = snap_clone.clone();
+                                        tokio::spawn(async move {
+                                            let preview = handle_inspect(&sess, seq, &target).await;
+                                            if let Ok(mut s) = snap_arc.lock() {
+                                                if s.preview.as_ref().is_none_or(|p| p.seq <= seq) {
+                                                    s.preview = Some(preview);
+                                                }
+                                            }
+                                            signal_fd(wake_raw_fd);
+                                        });
                                     }
                                     EngineCommand::Pause(id) => {
                                         if let Some(h) = session.get(TorrentIdOrHash::Id(id)) {
@@ -301,6 +338,17 @@ impl EngineHandle {
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, None);
                                         signal_fd(wake_raw_fd);
                                     }
+                                    EngineCommand::SelectAllFiles { id } => {
+                                        if let Some(h) = session.get(TorrentIdOrHash::Id(id)) {
+                                            let total_files = h.with_metadata(|m| m.file_infos.len()).unwrap_or(0);
+                                            if total_files > 0 {
+                                                let all: HashSet<usize> = (0..total_files).collect();
+                                                let _ = session.update_only_files(&h, &all).await;
+                                            }
+                                        }
+                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, None);
+                                        signal_fd(wake_raw_fd);
+                                    }
                                     EngineCommand::SetRateLimits { download_bps, upload_bps } => {
                                         session.ratelimits.set_download_bps(download_bps);
                                         session.ratelimits.set_upload_bps(upload_bps);
@@ -343,7 +391,7 @@ async fn handle_add(
     default_download_dir: &Path,
     target: &str,
     output_folder: Option<&Path>,
-    paused: bool,
+    only_files: Option<Vec<usize>>,
 ) -> Option<String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -369,9 +417,10 @@ async fn handle_add(
         .map(|p| p.to_string_lossy().into_owned());
 
     let opts = AddTorrentOptions {
-        paused,
+        paused: false,
         overwrite: true,
         output_folder: effective_output,
+        only_files,
         ..Default::default()
     };
 
@@ -384,6 +433,72 @@ async fn handle_add(
             }
         }
         Err(e) => Some(format!("添加任务失败: {e}")),
+    }
+}
+
+async fn handle_inspect(session: &Arc<Session>, seq: u64, target: &str) -> TorrentPreview {
+    let trimmed = target.trim();
+    let add = if trimmed.starts_with("magnet:?")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        AddTorrent::from_url(trimmed)
+    } else {
+        match AddTorrent::from_local_filename(trimmed) {
+            Ok(a) => a,
+            Err(e) => {
+                return TorrentPreview {
+                    seq,
+                    name: String::new(),
+                    files: Vec::new(),
+                    error: Some(format!("读取种子失败: {e}")),
+                };
+            }
+        }
+    };
+
+    let opts = AddTorrentOptions {
+        list_only: true,
+        ..Default::default()
+    };
+
+    match session.add_torrent(add, Some(opts)).await {
+        Ok(librqbit::AddTorrentResponse::ListOnly(resp)) => {
+            let name = resp
+                .info
+                .name()
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|| "未命名种子".into());
+            let files = resp
+                .info
+                .iter_file_details()
+                .enumerate()
+                .map(|(i, fd)| PreviewFile {
+                    index: i,
+                    path: fd.filename.to_pathbuf().to_string_lossy().into_owned(),
+                    len: fd.len,
+                    selected: true,
+                })
+                .collect();
+            TorrentPreview {
+                seq,
+                name,
+                files,
+                error: None,
+            }
+        }
+        Ok(_) => TorrentPreview {
+            seq,
+            name: String::new(),
+            files: Vec::new(),
+            error: Some("该任务已在下载列表中".into()),
+        },
+        Err(e) => TorrentPreview {
+            seq,
+            name: String::new(),
+            files: Vec::new(),
+            error: Some(format!("解析失败: {e}")),
+        },
     }
 }
 

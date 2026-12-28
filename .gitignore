@@ -3,3 +3,9 @@
 /pkg
 /src.bak
 
+
+# Arch makepkg build artifacts
+packaging/pkg/
+packaging/src/
+packaging/srstorrent/
+packaging/*.pkg.tar.*

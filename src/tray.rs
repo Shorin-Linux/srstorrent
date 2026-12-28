@@ -36,7 +36,7 @@ impl ksni::Tray for SrsTray {
     }
 
     fn icon_name(&self) -> String {
-        "srstorrent".into()
+        "srstorrent-symbolic".into()
     }
 
     fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {

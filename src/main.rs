@@ -151,12 +151,20 @@ fn main() {
     let _tray = TrayHandle::spawn(tray_tx, wake_raw);
 
     let engine = EngineHandle::start(&cfg, data_dir, wake_raw).expect("启动 BT 引擎失败");
-    for target in cli.targets {
-        engine.send(EngineCommand::Add {
-            target,
-            output_folder: Some(cfg.download_dir.clone()),
-            paused: false,
-        });
+    if cli.targets.len() == 1 && !cli.minimized {
+        let target = cli.targets.into_iter().next().unwrap();
+        if let Some((seq, t)) = ui.open_add_modal(&cfg.download_dir, Some(target)) {
+            engine.send(EngineCommand::Inspect { seq, target: t });
+        }
+        dirty = true;
+    } else {
+        for target in cli.targets {
+            engine.send(EngineCommand::Add {
+                target,
+                output_folder: Some(cfg.download_dir.clone()),
+                only_files: None,
+            });
+        }
     }
 
     let mut running = true;
@@ -178,12 +186,19 @@ fn main() {
                     dirty = true;
                 }
                 IpcCommand::AddTargets(targets) => {
-                    for t in targets {
-                        engine.send(EngineCommand::Add {
-                            target: t,
-                            output_folder: Some(cfg.download_dir.clone()),
-                            paused: false,
-                        });
+                    if targets.len() == 1 {
+                        let t = targets.into_iter().next().unwrap();
+                        if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(t)) {
+                            engine.send(EngineCommand::Inspect { seq, target });
+                        }
+                    } else {
+                        for t in targets {
+                            engine.send(EngineCommand::Add {
+                                target: t,
+                                output_folder: Some(cfg.download_dir.clone()),
+                                only_files: None,
+                            });
+                        }
                     }
                     if window.is_none() {
                         if let Ok(w) = WaylandWindow::connect("srstorrent", "srstorrent", cfg.window_width, cfg.window_height) {
@@ -227,6 +242,11 @@ fn main() {
         }
 
         let snap = engine.snapshot();
+        if let Some(preview) = &snap.preview
+            && ui.apply_preview(preview)
+        {
+            dirty = true;
+        }
         if snap.status_message != last_status_msg {
             last_status_msg = snap.status_message.clone();
             if let Some(msg) = &last_status_msg {
@@ -310,6 +330,16 @@ fn main() {
                         dirty = true;
                     }
                     WlEvent::PointerAxis { dy } => {
+                        if let Some(Modal::Add { files, file_scroll, .. }) = ui.modal.as_mut() {
+                            if !files.is_empty() {
+                                let total_h = files.len() as f64 * 26.0;
+                                let visible_h = files.len().min(6) as f64 * 26.0;
+                                let max_s = (total_h - visible_h).max(0.0);
+                                *file_scroll = (*file_scroll + dy * 2.5).clamp(0.0, max_s);
+                                dirty = true;
+                            }
+                            continue;
+                        }
                         let win_h = win.height() as f64;
                         let insp_h = if ui.inspector_open && ui.selected_id.is_some() {
                             INSPECTOR_H
@@ -390,14 +420,21 @@ fn main() {
                         dirty = true;
                     }
                     WlEvent::Drop(items) => {
-                        for item in items {
-                            engine.send(EngineCommand::Add {
-                                target: item,
-                                output_folder: Some(cfg.download_dir.clone()),
-                                paused: false,
-                            });
+                        if items.len() == 1 {
+                            let item = items.into_iter().next().unwrap();
+                            if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(item)) {
+                                engine.send(EngineCommand::Inspect { seq, target });
+                            }
+                        } else {
+                            for item in items {
+                                engine.send(EngineCommand::Add {
+                                    target: item,
+                                    output_folder: Some(cfg.download_dir.clone()),
+                                    only_files: None,
+                                });
+                            }
+                            ui.set_toast("已接收拖入的种子");
                         }
-                        ui.set_toast("已接收拖入的种子");
                         dirty = true;
                     }
                     _ => {}
@@ -466,7 +503,9 @@ fn handle_left_click(
         HitAction::None => {}
         HitAction::OpenAdd => {
             let clip = read_clipboard().filter(|s| s.starts_with("magnet:?"));
-            ui.open_add_modal(&cfg.download_dir, clip);
+            if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, clip) {
+                engine.send(EngineCommand::Inspect { seq, target });
+            }
         }
         HitAction::ToggleMainMenu => {
             ui.context_menu = None;
@@ -511,6 +550,11 @@ fn handle_left_click(
             ui.last_click = Some((id, now));
             if double {
                 ui.inspector_open = !ui.inspector_open;
+                if ui.inspector_open
+                    && snap.torrents.iter().find(|x| x.id == id).is_some_and(|t| t.files.len() > 1)
+                {
+                    ui.inspector_tab = InspectorTab::Files;
+                }
             }
         }
         HitAction::ToggleTorrentPause(id) => {
@@ -551,6 +595,9 @@ fn handle_left_click(
                 id: torrent_id,
                 file_index,
             });
+        }
+        HitAction::SelectAllTorrentFiles(torrent_id) => {
+            engine.send(EngineCommand::SelectAllFiles { id: torrent_id });
         }
         HitAction::ToggleAltSpeed => {
             cfg.alt_speed_enabled = !cfg.alt_speed_enabled;
@@ -608,6 +655,9 @@ fn handle_left_click(
             {
                 target.value = clip;
                 target.preedit.clear();
+                if let Some((seq, t)) = ui.trigger_add_preview() {
+                    engine.send(EngineCommand::Inspect { seq, target: t });
+                }
             }
         }
         HitAction::ModalBrowseFile => {
@@ -616,6 +666,9 @@ fn handle_left_click(
             {
                 target.value = path;
                 target.preedit.clear();
+                if let Some((seq, t)) = ui.trigger_add_preview() {
+                    engine.send(EngineCommand::Inspect { seq, target: t });
+                }
             }
         }
         HitAction::ModalBrowseDir => {
@@ -633,8 +686,28 @@ fn handle_left_click(
                 }
             }
         }
+        HitAction::ModalTogglePreviewFile(idx) => {
+            if let Some(Modal::Add { files, .. }) = ui.modal.as_mut()
+                && let Some(f) = files.iter_mut().find(|x| x.index == idx)
+            {
+                f.selected = !f.selected;
+            }
+        }
+        HitAction::ModalPreviewSelectAll => {
+            if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
+                for f in files.iter_mut() {
+                    f.selected = true;
+                }
+            }
+        }
+        HitAction::ModalPreviewInvert => {
+            if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
+                for f in files.iter_mut() {
+                    f.selected = !f.selected;
+                }
+            }
+        }
         HitAction::ModalToggleBool => match ui.modal.as_mut() {
-            Some(Modal::Add { start_immediately, .. }) => *start_immediately = !*start_immediately,
             Some(Modal::Delete { delete_files, .. }) => *delete_files = !*delete_files,
             Some(Modal::CloseConfirm { remember }) => *remember = !*remember,
             _ => {}
@@ -674,19 +747,60 @@ fn confirm_modal(
         Modal::Add {
             target,
             save_dir,
-            start_immediately,
-            ..
+            focus,
+            preview_seq,
+            preview_loading,
+            preview_name,
+            preview_error,
+            files,
+            file_scroll,
         } => {
             let t = target.value.trim().to_string();
             if t.is_empty() {
+                ui.modal = Some(Modal::Add {
+                    target,
+                    save_dir,
+                    focus,
+                    preview_seq,
+                    preview_loading,
+                    preview_name,
+                    preview_error,
+                    files,
+                    file_scroll,
+                });
                 ui.set_toast("请输入磁力链接或 .torrent 文件路径");
                 return;
             }
+            let only_files = if files.is_empty() {
+                None
+            } else {
+                let selected: Vec<usize> = files.iter().filter(|f| f.selected).map(|f| f.index).collect();
+                if selected.is_empty() {
+                    ui.modal = Some(Modal::Add {
+                        target,
+                        save_dir,
+                        focus,
+                        preview_seq,
+                        preview_loading,
+                        preview_name,
+                        preview_error,
+                        files,
+                        file_scroll,
+                    });
+                    ui.set_toast("请至少选择一个文件");
+                    return;
+                }
+                if selected.len() == files.len() {
+                    None
+                } else {
+                    Some(selected)
+                }
+            };
             let dir = expand_tilde(save_dir.value.trim());
             engine.send(EngineCommand::Add {
                 target: t,
                 output_folder: Some(dir),
-                paused: !start_immediately,
+                only_files,
             });
         }
         Modal::Delete {
@@ -790,6 +904,11 @@ fn handle_key(
                 && let Some(field) = active_modal_field(ui.modal.as_mut())
             {
                 field.push_str(&clip);
+                if matches!(ui.modal, Some(Modal::Add { focus: 0, .. }))
+                    && let Some((seq, t)) = ui.trigger_add_preview()
+                {
+                    engine.send(EngineCommand::Inspect { seq, target: t });
+                }
             }
             return;
         }
@@ -828,20 +947,16 @@ fn handle_key(
         match utf8 {
             "v" | "V" => {
                 if let Some(clip) = read_clipboard() {
-                    if clip.starts_with("magnet:?") || clip.ends_with(".torrent") {
-                        engine.send(EngineCommand::Add {
-                            target: clip,
-                            output_folder: Some(cfg.download_dir.clone()),
-                            paused: false,
-                        });
-                    } else {
-                        ui.open_add_modal(&cfg.download_dir, Some(clip));
+                    if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(clip)) {
+                        engine.send(EngineCommand::Inspect { seq, target });
                     }
                 } else {
                     ui.set_toast("剪贴板为空");
                 }
             }
-            "o" | "O" => ui.open_add_modal(&cfg.download_dir, None),
+            "o" | "O" => {
+                let _ = ui.open_add_modal(&cfg.download_dir, None);
+            }
             "q" | "Q" => *running = false,
             "," => ui.open_settings_modal(cfg),
             _ => {}
@@ -856,7 +971,9 @@ fn handle_key(
             ui.modal = Some(Modal::Shortcuts);
         }
         (_, "/") => ui.search_focused = true,
-        (_, "a") => ui.open_add_modal(&cfg.download_dir, None),
+        (_, "a") => {
+            let _ = ui.open_add_modal(&cfg.download_dir, None);
+        }
         (_, "1") => ui.filter = FilterTab::All,
         (_, "2") => ui.filter = FilterTab::Downloading,
         (_, "3") => ui.filter = FilterTab::Seeding,
