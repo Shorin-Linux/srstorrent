@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,7 @@ pub enum Modal {
         preview_error: Option<String>,
         files: Vec<PreviewFile>,
         file_scroll: f64,
+        collapsed_dirs: HashSet<String>,
     },
     Delete {
         torrent_id: usize,
@@ -181,6 +182,8 @@ pub enum HitAction {
     ToggleInspector,
     SetInspectorTab(InspectorTab),
     ToggleFile { torrent_id: usize, file_index: usize },
+    ToggleDirFiles { torrent_id: usize, file_indices: Vec<usize> },
+    InspectorToggleDir { torrent_id: usize, dir_key: String },
     SelectAllTorrentFiles(usize),
     ToggleAltSpeed,
     ContextAction { torrent_id: usize, idx: usize },
@@ -189,6 +192,9 @@ pub enum HitAction {
     ModalPasteTarget,
     ModalBrowseDir,
     ModalTogglePreviewFile(usize),
+    ModalTogglePreviewDir(Vec<usize>),
+    ModalToggleDirCollapse(String),
+    ModalPreviewToggleCollapseAll,
     ModalPreviewSelectAll,
     ModalPreviewInvert,
     ModalToggleBool,
@@ -215,6 +221,7 @@ pub struct UiState {
     pub inspector_open: bool,
     pub inspector_tab: InspectorTab,
     pub inspector_scroll: f64,
+    pub inspector_collapsed_dirs: HashSet<(usize, String)>,
     pub modal: Option<Modal>,
     pub context_menu: Option<ContextMenu>,
     pub main_menu_open: bool,
@@ -253,6 +260,7 @@ impl UiState {
             inspector_open: cfg.show_inspector,
             inspector_tab: InspectorTab::Overview,
             inspector_scroll: 0.0,
+            inspector_collapsed_dirs: HashSet::new(),
             modal: None,
             context_menu: None,
             main_menu_open: false,
@@ -514,6 +522,7 @@ impl UiState {
             preview_error: None,
             files: Vec::new(),
             file_scroll: 0.0,
+            collapsed_dirs: HashSet::new(),
         });
         req
     }
@@ -527,6 +536,7 @@ impl UiState {
             preview_error,
             files,
             file_scroll,
+            collapsed_dirs,
             ..
         }) = self.modal.as_mut()
         else {
@@ -539,6 +549,7 @@ impl UiState {
             *preview_error = None;
             files.clear();
             *file_scroll = 0.0;
+            collapsed_dirs.clear();
             return None;
         }
         let seq = self.next_preview_seq;
@@ -549,6 +560,7 @@ impl UiState {
         *preview_error = None;
         files.clear();
         *file_scroll = 0.0;
+        collapsed_dirs.clear();
         Some((seq, trimmed))
     }
 
@@ -560,6 +572,7 @@ impl UiState {
             preview_error,
             files,
             file_scroll,
+            collapsed_dirs,
             ..
         }) = self.modal.as_mut()
         else {
@@ -577,7 +590,62 @@ impl UiState {
         *preview_error = preview.error.clone();
         *files = preview.files.clone();
         *file_scroll = 0.0;
+        collapsed_dirs.clear();
+        // For large multi-folder packs (>16 files), start with subdirectories collapsed for easy scanning
+        if files.len() > 16 {
+            for key in collect_all_dir_keys(files.iter().map(|f| f.path.as_str())) {
+                collapsed_dirs.insert(key);
+            }
+        }
         true
+    }
+
+    pub fn scroll_add_preview_by(&mut self, dy: f64) -> bool {
+        let Some(Modal::Add {
+            files,
+            file_scroll,
+            collapsed_dirs,
+            ..
+        }) = self.modal.as_mut()
+        else {
+            return false;
+        };
+        if files.is_empty() {
+            return false;
+        }
+        let rows = build_file_tree(
+            files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
+            collapsed_dirs,
+        );
+        let row_h = 26.0;
+        let visible_rows = rows.len().min(8);
+        let max_s = ((rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
+        *file_scroll = (*file_scroll + dy).clamp(0.0, max_s);
+        true
+    }
+
+    pub fn toggle_add_collapse_all(&mut self) {
+        let Some(Modal::Add {
+            files,
+            file_scroll,
+            collapsed_dirs,
+            ..
+        }) = self.modal.as_mut()
+        else {
+            return;
+        };
+        let all_dirs = collect_all_dir_keys(files.iter().map(|f| f.path.as_str()));
+        if all_dirs.is_empty() {
+            return;
+        }
+        if collapsed_dirs.len() >= all_dirs.len() {
+            collapsed_dirs.clear();
+        } else {
+            for k in all_dirs {
+                collapsed_dirs.insert(k);
+            }
+        }
+        *file_scroll = 0.0;
     }
 
     pub fn open_settings_modal(&mut self, cfg: &AppConfig) {
@@ -1234,58 +1302,160 @@ impl UiState {
                 if t.files.is_empty() {
                     cr.draw_text("等待元数据解析文件列表…", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
                 } else {
+                    let collapsed: HashSet<String> = self
+                        .inspector_collapsed_dirs
+                        .iter()
+                        .filter(|(tid, _)| *tid == t.id)
+                        .map(|(_, k)| k.clone())
+                        .collect();
+                    let rows = build_file_tree(
+                        t.files
+                            .iter()
+                            .map(|f| (f.index, f.path.as_str(), f.len, f.progress_bytes, f.selected)),
+                        &collapsed,
+                    );
+                    let has_dirs = rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
                     let row_h = 26.0;
-                    let total_h = t.files.len() as f64 * row_h;
+                    let total_h = rows.len() as f64 * row_h;
                     let max_s = (total_h - body_h).max(0.0);
                     self.inspector_scroll = self.inspector_scroll.clamp(0.0, max_s);
-                    for (i, f) in t.files.iter().enumerate() {
+                    let sb_pad = if max_s > 0.0 { 12.0 } else { 0.0 };
+                    for (i, row) in rows.iter().enumerate() {
                         let ry = body_y + i as f64 * row_h - self.inspector_scroll;
                         if ry + row_h < body_y || ry > body_y + body_h {
                             continue;
                         }
-                        let cb = Rect::new(16.0, ry + 5.0, 15.0, 15.0);
-                        if f.selected {
-                            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent);
-                            cr.draw_text_centered("✓", cb.x + 7.5, cb.y + 7.5, &theme.font_family, 11.0, theme.accent_fg, true);
-                        } else {
-                            cr.stroke_rounded_rect(cb.x + 0.5, cb.y + 0.5, cb.w - 1.0, cb.h - 1.0, 4.0, 1.2, theme.text_muted);
+                        let row_rect = Rect::new(12.0, ry, w - 24.0 - sb_pad, row_h);
+                        if row_rect.contains(self.mouse_x, self.mouse_y) {
+                            cr.fill_rounded_rect(row_rect.x, row_rect.y, row_rect.w, row_rect.h, 5.0, theme.hover.with_alpha(110));
                         }
-                        let row_rect = Rect::new(12.0, ry, w - 24.0, row_h);
-                        self.push_hit(
-                            row_rect,
-                            HitAction::ToggleFile {
-                                torrent_id: t.id,
-                                file_index: f.index,
-                            },
-                            CursorShape::Pointer,
-                        );
-                        let pct = if f.len == 0 {
-                            100.0
-                        } else {
-                            (f.progress_bytes as f64 / f.len as f64 * 100.0).clamp(0.0, 100.0)
-                        };
-                        let right_text = format!("{} ({:.0}%)", format_bytes(f.len), pct);
-                        let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
-                        cr.draw_text(
-                            &f.path,
-                            38.0,
-                            ry + 5.0,
-                            &theme.font_family,
-                            12.0,
-                            if f.selected { theme.text } else { theme.text_muted },
-                            false,
-                            Some((w - 56.0 - rw).max(80.0)),
-                        );
-                        cr.draw_text(
-                            &right_text,
-                            w - rw - 16.0,
-                            ry + 5.0,
-                            &theme.font_family,
-                            11.5,
-                            theme.text_dim,
-                            false,
-                            None,
-                        );
+                        match row {
+                            FileTreeRow::Dir {
+                                key,
+                                name,
+                                depth,
+                                collapsed: is_col,
+                                check,
+                                file_indices,
+                                total_files,
+                                selected_files,
+                                total_bytes,
+                                progress_bytes,
+                            } => {
+                                let base_x = 16.0 + *depth as f64 * 18.0;
+                                draw_chevron(cr, base_x + 6.0, ry + row_h * 0.5, !*is_col, theme.text_muted);
+                                let cb = Rect::new(base_x + 16.0, ry + 5.5, 15.0, 15.0);
+                                draw_tristate_checkbox(cr, cb, *check, theme);
+                                let folder_col = if *check != CheckState::Unchecked {
+                                    theme.accent.with_alpha(200)
+                                } else {
+                                    theme.text_muted
+                                };
+                                draw_folder_icon(cr, cb.x + 27.0, ry + row_h * 0.5, 6.2, folder_col);
+                                let pct = if *total_bytes == 0 {
+                                    100.0
+                                } else {
+                                    (*progress_bytes as f64 / *total_bytes as f64 * 100.0).clamp(0.0, 100.0)
+                                };
+                                let right_text = format!("{}/{} 项 · {} ({:.0}%)", selected_files, total_files, format_bytes(*total_bytes), pct);
+                                let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
+                                let text_x = cb.x + 40.0;
+                                cr.draw_text_vcentered(
+                                    name,
+                                    text_x,
+                                    ry + row_h * 0.5,
+                                    &theme.font_family,
+                                    12.0,
+                                    if *check != CheckState::Unchecked { theme.text } else { theme.text_muted },
+                                    true,
+                                    Some((row_rect.x + row_rect.w - text_x - rw - 14.0).max(60.0)),
+                                );
+                                cr.draw_text_vcentered(
+                                    &right_text,
+                                    row_rect.x + row_rect.w - rw - 6.0,
+                                    ry + row_h * 0.5,
+                                    &theme.font_family,
+                                    11.5,
+                                    theme.text_dim,
+                                    false,
+                                    None,
+                                );
+                                // Row click toggles expand/collapse; checkbox hit pushed after so it takes priority
+                                self.push_hit(
+                                    row_rect,
+                                    HitAction::InspectorToggleDir {
+                                        torrent_id: t.id,
+                                        dir_key: key.clone(),
+                                    },
+                                    CursorShape::Pointer,
+                                );
+                                let cb_hit = Rect::new(cb.x - 2.0, ry, cb.w + 4.0, row_h);
+                                self.push_hit(
+                                    cb_hit,
+                                    HitAction::ToggleDirFiles {
+                                        torrent_id: t.id,
+                                        file_indices: file_indices.clone(),
+                                    },
+                                    CursorShape::Pointer,
+                                );
+                            }
+                            FileTreeRow::File {
+                                index,
+                                name,
+                                depth,
+                                selected,
+                                len,
+                                progress_bytes,
+                            } => {
+                                let indent_x = 16.0 + *depth as f64 * 18.0 + if has_dirs { 16.0 } else { 0.0 };
+                                let cb = Rect::new(indent_x, ry + 5.5, 15.0, 15.0);
+                                draw_tristate_checkbox(
+                                    cr,
+                                    cb,
+                                    if *selected { CheckState::Checked } else { CheckState::Unchecked },
+                                    theme,
+                                );
+                                let pct = if *len == 0 {
+                                    100.0
+                                } else {
+                                    (*progress_bytes as f64 / *len as f64 * 100.0).clamp(0.0, 100.0)
+                                };
+                                let right_text = format!("{} ({:.0}%)", format_bytes(*len), pct);
+                                let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
+                                let text_x = cb.x + 22.0;
+                                cr.draw_text_vcentered(
+                                    name,
+                                    text_x,
+                                    ry + row_h * 0.5,
+                                    &theme.font_family,
+                                    12.0,
+                                    if *selected { theme.text } else { theme.text_muted },
+                                    false,
+                                    Some((row_rect.x + row_rect.w - text_x - rw - 14.0).max(60.0)),
+                                );
+                                cr.draw_text_vcentered(
+                                    &right_text,
+                                    row_rect.x + row_rect.w - rw - 6.0,
+                                    ry + row_h * 0.5,
+                                    &theme.font_family,
+                                    11.5,
+                                    theme.text_dim,
+                                    false,
+                                    None,
+                                );
+                                self.push_hit(
+                                    row_rect,
+                                    HitAction::ToggleFile {
+                                        torrent_id: t.id,
+                                        file_index: *index,
+                                    },
+                                    CursorShape::Pointer,
+                                );
+                            }
+                        }
+                    }
+                    if max_s > 0.0 {
+                        draw_thin_scrollbar(cr, w - 10.0, body_y + 2.0, body_h - 4.0, self.inspector_scroll, total_h, theme);
                     }
                 }
             }
@@ -1589,12 +1759,22 @@ impl UiState {
                 preview_error,
                 files,
                 file_scroll,
+                collapsed_dirs,
                 ..
             } => {
-                let mw = 540.0_f64.min(w - 32.0);
+                let mw = 580.0_f64.min(w - 32.0);
                 let has_files = !files.is_empty();
+                let tree_rows = if has_files {
+                    build_file_tree(
+                        files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
+                        collapsed_dirs,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let has_dirs = tree_rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
                 let file_row_h = 26.0;
-                let visible_rows = files.len().min(6);
+                let visible_rows = tree_rows.len().min(8);
                 let preview_block_h = if has_files {
                     32.0 + (visible_rows as f64 * file_row_h) + 8.0
                 } else if *preview_loading || preview_error.is_some() {
@@ -1642,15 +1822,22 @@ impl UiState {
                         12.0,
                         theme.text_dim,
                         false,
-                        Some(box_r.w - 110.0),
+                        Some(box_r.w - if has_dirs { 154.0 } else { 110.0 }),
                     );
 
                     let inv_r = Rect::new(box_r.x + box_r.w - 46.0, box_r.y + 5.0, 38.0, 22.0);
                     let all_r = Rect::new(inv_r.x - 42.0, box_r.y + 5.0, 38.0, 22.0);
-                    for (r, lbl, act) in [
+                    let mut hdr_btns: Vec<(Rect, &str, HitAction)> = vec![
                         (all_r, "全选", HitAction::ModalPreviewSelectAll),
                         (inv_r, "反选", HitAction::ModalPreviewInvert),
-                    ] {
+                    ];
+                    if has_dirs {
+                        let col_r = Rect::new(all_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
+                        let all_dir_count = collect_all_dir_keys(files.iter().map(|f| f.path.as_str())).len();
+                        let col_lbl = if collapsed_dirs.len() >= all_dir_count { "展开" } else { "折叠" };
+                        hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
+                    }
+                    for (r, lbl, act) in hdr_btns {
                         if interactive && r.contains(self.mouse_x, self.mouse_y) {
                             cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0, theme.hover);
                         }
@@ -1664,53 +1851,125 @@ impl UiState {
 
                     let list_top = box_r.y + 34.0;
                     let list_h = box_r.h - 38.0;
-                    let total_h = files.len() as f64 * file_row_h;
+                    let total_h = tree_rows.len() as f64 * file_row_h;
                     let max_s = (total_h - list_h).max(0.0);
                     let scroll = file_scroll.clamp(0.0, max_s);
+                    let sb_pad = if max_s > 0.0 { 11.0 } else { 0.0 };
 
                     cr.save();
                     cr.clip_rect(box_r.x + 2.0, list_top, box_r.w - 4.0, list_h);
-                    for (i, f) in files.iter().enumerate() {
+                    for (i, row) in tree_rows.iter().enumerate() {
                         let ry = list_top + i as f64 * file_row_h - scroll;
                         if ry + file_row_h < list_top || ry > list_top + list_h {
                             continue;
                         }
-                        let row_r = Rect::new(box_r.x + 6.0, ry, box_r.w - 12.0, file_row_h);
+                        let row_r = Rect::new(box_r.x + 6.0, ry, box_r.w - 12.0 - sb_pad, file_row_h);
                         if interactive && row_r.contains(self.mouse_x, self.mouse_y) {
                             cr.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, 5.0, theme.hover.with_alpha(120));
                         }
-                        let cb = Rect::new(row_r.x + 4.0, ry + 5.5, 15.0, 15.0);
-                        if f.selected {
-                            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent);
-                            cr.draw_text_centered("✓", cb.x + 7.5, cb.y + 7.5, &theme.font_family, 10.5, theme.accent_fg, true);
-                        } else {
-                            cr.stroke_rounded_rect(cb.x + 0.5, cb.y + 0.5, cb.w - 1.0, cb.h - 1.0, 4.0, 1.2, theme.text_muted);
+                        match row {
+                            FileTreeRow::Dir {
+                                key,
+                                name,
+                                depth,
+                                collapsed: is_col,
+                                check,
+                                file_indices,
+                                total_files,
+                                selected_files,
+                                total_bytes,
+                                ..
+                            } => {
+                                let base_x = row_r.x + 4.0 + *depth as f64 * 18.0;
+                                draw_chevron(cr, base_x + 6.0, ry + file_row_h * 0.5, !*is_col, theme.text_muted);
+                                let cb = Rect::new(base_x + 16.0, ry + 5.5, 15.0, 15.0);
+                                draw_tristate_checkbox(cr, cb, *check, theme);
+                                let folder_col = if *check != CheckState::Unchecked {
+                                    theme.accent.with_alpha(200)
+                                } else {
+                                    theme.text_muted
+                                };
+                                draw_folder_icon(cr, cb.x + 27.0, ry + file_row_h * 0.5, 6.2, folder_col);
+                                let sz = if *selected_files == *total_files {
+                                    format!("{} 项 · {}", total_files, format_bytes(*total_bytes))
+                                } else {
+                                    format!("{}/{} 项 · {}", selected_files, total_files, format_bytes(*total_bytes))
+                                };
+                                let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
+                                let text_x = cb.x + 40.0;
+                                cr.draw_text_vcentered(
+                                    name,
+                                    text_x,
+                                    ry + file_row_h * 0.5,
+                                    &theme.font_family,
+                                    12.0,
+                                    if *check != CheckState::Unchecked { theme.text } else { theme.text_muted },
+                                    true,
+                                    Some((row_r.x + row_r.w - text_x - sw - 12.0).max(60.0)),
+                                );
+                                cr.draw_text_vcentered(
+                                    &sz,
+                                    row_r.x + row_r.w - sw - 6.0,
+                                    ry + file_row_h * 0.5,
+                                    &theme.font_family,
+                                    11.5,
+                                    theme.text_muted,
+                                    false,
+                                    None,
+                                );
+                                if interactive {
+                                    self.push_hit(row_r, HitAction::ModalToggleDirCollapse(key.clone()), CursorShape::Pointer);
+                                    let cb_hit = Rect::new(cb.x - 2.0, ry, cb.w + 4.0, file_row_h);
+                                    self.push_hit(cb_hit, HitAction::ModalTogglePreviewDir(file_indices.clone()), CursorShape::Pointer);
+                                }
+                            }
+                            FileTreeRow::File {
+                                index,
+                                name,
+                                depth,
+                                selected,
+                                len,
+                                ..
+                            } => {
+                                let indent_x = row_r.x + 4.0 + *depth as f64 * 18.0 + if has_dirs { 16.0 } else { 0.0 };
+                                let cb = Rect::new(indent_x, ry + 5.5, 15.0, 15.0);
+                                draw_tristate_checkbox(
+                                    cr,
+                                    cb,
+                                    if *selected { CheckState::Checked } else { CheckState::Unchecked },
+                                    theme,
+                                );
+                                let sz = format_bytes(*len);
+                                let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
+                                let text_x = cb.x + 22.0;
+                                cr.draw_text_vcentered(
+                                    name,
+                                    text_x,
+                                    ry + file_row_h * 0.5,
+                                    &theme.font_family,
+                                    12.0,
+                                    if *selected { theme.text } else { theme.text_muted },
+                                    false,
+                                    Some((row_r.x + row_r.w - text_x - sw - 12.0).max(60.0)),
+                                );
+                                cr.draw_text_vcentered(
+                                    &sz,
+                                    row_r.x + row_r.w - sw - 6.0,
+                                    ry + file_row_h * 0.5,
+                                    &theme.font_family,
+                                    11.5,
+                                    theme.text_muted,
+                                    false,
+                                    None,
+                                );
+                                if interactive {
+                                    self.push_hit(row_r, HitAction::ModalTogglePreviewFile(*index), CursorShape::Pointer);
+                                }
+                            }
                         }
-                        let sz = format_bytes(f.len);
-                        let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
-                        cr.draw_text_vcentered(
-                            &f.path,
-                            cb.x + 22.0,
-                            ry + file_row_h * 0.5,
-                            &theme.font_family,
-                            12.0,
-                            if f.selected { theme.text } else { theme.text_muted },
-                            false,
-                            Some((row_r.w - sw - 38.0).max(80.0)),
-                        );
-                        cr.draw_text_vcentered(
-                            &sz,
-                            row_r.x + row_r.w - sw - 6.0,
-                            ry + file_row_h * 0.5,
-                            &theme.font_family,
-                            11.5,
-                            theme.text_muted,
-                            false,
-                            None,
-                        );
-                        if interactive {
-                            self.push_hit(row_r, HitAction::ModalTogglePreviewFile(f.index), CursorShape::Pointer);
-                        }
+                    }
+                    if max_s > 0.0 {
+                        draw_thin_scrollbar(cr, box_r.x + box_r.w - 8.0, list_top + 2.0, list_h - 4.0, scroll, total_h, theme);
                     }
                     cr.restore();
                     cur_y += preview_block_h + 14.0;
@@ -2202,4 +2461,247 @@ fn draw_close_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
     cr.line_to(cx - r, cy + r);
     cr.stroke();
     cr.restore();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+enum FileTreeRow {
+    Dir {
+        key: String,
+        name: String,
+        depth: usize,
+        collapsed: bool,
+        check: CheckState,
+        file_indices: Vec<usize>,
+        total_files: usize,
+        selected_files: usize,
+        total_bytes: u64,
+        progress_bytes: u64,
+    },
+    File {
+        index: usize,
+        name: String,
+        depth: usize,
+        selected: bool,
+        len: u64,
+        progress_bytes: u64,
+    },
+}
+
+struct TreeLeaf {
+    index: usize,
+    name: String,
+    len: u64,
+    progress_bytes: u64,
+    selected: bool,
+}
+
+#[derive(Default)]
+struct TreeNode {
+    dirs: BTreeMap<String, TreeNode>,
+    files: Vec<TreeLeaf>,
+}
+
+impl TreeNode {
+    fn insert(&mut self, parts: &[&str], leaf: TreeLeaf) {
+        if parts.len() <= 1 {
+            self.files.push(leaf);
+        } else {
+            self.dirs
+                .entry(parts[0].to_string())
+                .or_default()
+                .insert(&parts[1..], leaf);
+        }
+    }
+
+    fn aggregate(&self, indices: &mut Vec<usize>) -> (usize, usize, u64, u64) {
+        let mut total_files = 0usize;
+        let mut selected_files = 0usize;
+        let mut total_bytes = 0u64;
+        let mut progress_bytes = 0u64;
+        for child in self.dirs.values() {
+            let (tf, sf, tb, pb) = child.aggregate(indices);
+            total_files += tf;
+            selected_files += sf;
+            total_bytes = total_bytes.saturating_add(tb);
+            progress_bytes = progress_bytes.saturating_add(pb);
+        }
+        for f in &self.files {
+            indices.push(f.index);
+            total_files += 1;
+            if f.selected {
+                selected_files += 1;
+            }
+            total_bytes = total_bytes.saturating_add(f.len);
+            progress_bytes = progress_bytes.saturating_add(f.progress_bytes);
+        }
+        (total_files, selected_files, total_bytes, progress_bytes)
+    }
+
+    fn flatten(
+        &self,
+        prefix: &str,
+        depth: usize,
+        collapsed: &HashSet<String>,
+        out: &mut Vec<FileTreeRow>,
+    ) {
+        let mut dir_names: Vec<&String> = self.dirs.keys().collect();
+        dir_names.sort_by_key(|s| s.to_lowercase());
+        for name in dir_names {
+            let child = &self.dirs[name];
+            let key = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let mut file_indices = Vec::new();
+            let (total_files, selected_files, total_bytes, progress_bytes) =
+                child.aggregate(&mut file_indices);
+            let check = if selected_files == 0 {
+                CheckState::Unchecked
+            } else if selected_files == total_files {
+                CheckState::Checked
+            } else {
+                CheckState::Partial
+            };
+            let is_collapsed = collapsed.contains(&key);
+            out.push(FileTreeRow::Dir {
+                key: key.clone(),
+                name: name.clone(),
+                depth,
+                collapsed: is_collapsed,
+                check,
+                file_indices,
+                total_files,
+                selected_files,
+                total_bytes,
+                progress_bytes,
+            });
+            if !is_collapsed {
+                child.flatten(&key, depth + 1, collapsed, out);
+            }
+        }
+
+        let mut file_refs: Vec<&TreeLeaf> = self.files.iter().collect();
+        file_refs.sort_by_key(|f| f.name.to_lowercase());
+        for f in file_refs {
+            out.push(FileTreeRow::File {
+                index: f.index,
+                name: f.name.clone(),
+                depth,
+                selected: f.selected,
+                len: f.len,
+                progress_bytes: f.progress_bytes,
+            });
+        }
+    }
+}
+
+fn collect_all_dir_keys<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut set = HashSet::new();
+    for path in paths {
+        let parts: Vec<&str> = path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() <= 1 {
+            continue;
+        }
+        let mut acc = String::new();
+        for seg in &parts[..parts.len() - 1] {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            set.insert(acc.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn build_file_tree<'a>(
+    items: impl Iterator<Item = (usize, &'a str, u64, u64, bool)>,
+    collapsed: &HashSet<String>,
+) -> Vec<FileTreeRow> {
+    let mut root = TreeNode::default();
+    for (index, path, len, progress_bytes, selected) in items {
+        let parts: Vec<&str> = path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let name = parts.last().copied().unwrap_or(path).to_string();
+        root.insert(
+            &parts,
+            TreeLeaf {
+                index,
+                name,
+                len,
+                progress_bytes,
+                selected,
+            },
+        );
+    }
+    let mut out = Vec::new();
+    root.flatten("", 0, collapsed, &mut out);
+    out
+}
+
+fn draw_tristate_checkbox(cr: &Context, cb: Rect, state: CheckState, theme: &Theme) {
+    match state {
+        CheckState::Checked => {
+            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent);
+            cr.draw_text_centered("✓", cb.x + cb.w * 0.5, cb.y + cb.h * 0.5, &theme.font_family, 10.5, theme.accent_fg, true);
+        }
+        CheckState::Partial => {
+            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent.with_alpha(210));
+            cr.fill_rounded_rect(cb.x + 3.5, cb.y + cb.h * 0.5 - 0.9, cb.w - 7.0, 1.8, 0.9, theme.accent_fg);
+        }
+        CheckState::Unchecked => {
+            cr.stroke_rounded_rect(cb.x + 0.5, cb.y + 0.5, cb.w - 1.0, cb.h - 1.0, 4.0, 1.2, theme.text_muted);
+        }
+    }
+}
+
+fn draw_chevron(cr: &Context, cx: f64, cy: f64, expanded: bool, col: Rgba) {
+    cr.save();
+    cr.set_color(col);
+    cr.set_line_width(1.5);
+    cr.set_round_caps();
+    cr.new_path();
+    if expanded {
+        cr.move_to(cx - 3.5, cy - 1.8);
+        cr.line_to(cx, cy + 2.0);
+        cr.line_to(cx + 3.5, cy - 1.8);
+    } else {
+        cr.move_to(cx - 1.8, cy - 3.5);
+        cr.line_to(cx + 2.0, cy);
+        cr.line_to(cx - 1.8, cy + 3.5);
+    }
+    cr.stroke();
+    cr.restore();
+}
+
+fn draw_thin_scrollbar(
+    cr: &Context,
+    x: f64,
+    track_y: f64,
+    track_h: f64,
+    scroll: f64,
+    total_h: f64,
+    theme: &Theme,
+) {
+    if total_h <= track_h || track_h <= 8.0 {
+        return;
+    }
+    let thumb_h = ((track_h / total_h) * track_h).clamp(22.0, track_h);
+    let max_s = (total_h - track_h).max(1.0);
+    let ratio = (scroll / max_s).clamp(0.0, 1.0);
+    let thumb_y = track_y + ratio * (track_h - thumb_h);
+    cr.fill_rounded_rect(x, track_y, 4.0, track_h, 2.0, theme.border_subtle.with_alpha(90));
+    cr.fill_rounded_rect(x, thumb_y, 4.0, thumb_h, 2.0, theme.text_muted.with_alpha(170));
 }

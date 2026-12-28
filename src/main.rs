@@ -330,14 +330,8 @@ fn main() {
                         dirty = true;
                     }
                     WlEvent::PointerAxis { dy } => {
-                        if let Some(Modal::Add { files, file_scroll, .. }) = ui.modal.as_mut() {
-                            if !files.is_empty() {
-                                let total_h = files.len() as f64 * 26.0;
-                                let visible_h = files.len().min(6) as f64 * 26.0;
-                                let max_s = (total_h - visible_h).max(0.0);
-                                *file_scroll = (*file_scroll + dy * 2.5).clamp(0.0, max_s);
-                                dirty = true;
-                            }
+                        if ui.scroll_add_preview_by(dy * 2.5) {
+                            dirty = true;
                             continue;
                         }
                         let win_h = win.height() as f64;
@@ -600,6 +594,18 @@ fn handle_left_click(
                 file_index,
             });
         }
+        HitAction::ToggleDirFiles { torrent_id, file_indices } => {
+            engine.send(EngineCommand::ToggleDirFiles {
+                id: torrent_id,
+                file_indices,
+            });
+        }
+        HitAction::InspectorToggleDir { torrent_id, dir_key } => {
+            let key = (torrent_id, dir_key);
+            if !ui.inspector_collapsed_dirs.remove(&key) {
+                ui.inspector_collapsed_dirs.insert(key);
+            }
+        }
         HitAction::SelectAllTorrentFiles(torrent_id) => {
             engine.send(EngineCommand::SelectAllFiles { id: torrent_id });
         }
@@ -697,6 +703,29 @@ fn handle_left_click(
                 f.selected = !f.selected;
             }
         }
+        HitAction::ModalTogglePreviewDir(indices) => {
+            if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
+                let all_sel = indices
+                    .iter()
+                    .all(|idx| files.iter().find(|f| f.index == *idx).is_some_and(|f| f.selected));
+                let new_val = !all_sel;
+                for idx in indices {
+                    if let Some(f) = files.iter_mut().find(|x| x.index == idx) {
+                        f.selected = new_val;
+                    }
+                }
+            }
+        }
+        HitAction::ModalToggleDirCollapse(dir_key) => {
+            if let Some(Modal::Add { collapsed_dirs, .. }) = ui.modal.as_mut() {
+                if !collapsed_dirs.remove(&dir_key) {
+                    collapsed_dirs.insert(dir_key);
+                }
+            }
+        }
+        HitAction::ModalPreviewToggleCollapseAll => {
+            ui.toggle_add_collapse_all();
+        }
         HitAction::ModalPreviewSelectAll => {
             if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
                 for f in files.iter_mut() {
@@ -758,6 +787,7 @@ fn confirm_modal(
             preview_error,
             files,
             file_scroll,
+            collapsed_dirs,
         } => {
             let t = target.value.trim().to_string();
             if t.is_empty() {
@@ -771,6 +801,7 @@ fn confirm_modal(
                     preview_error,
                     files,
                     file_scroll,
+                    collapsed_dirs,
                 });
                 ui.set_toast("请输入磁力链接或 .torrent 文件路径");
                 return;
@@ -790,6 +821,7 @@ fn confirm_modal(
                         preview_error,
                         files,
                         file_scroll,
+                        collapsed_dirs,
                     });
                     ui.set_toast("请至少选择一个文件");
                     return;

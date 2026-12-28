@@ -139,6 +139,10 @@ pub enum EngineCommand {
         id: usize,
         file_index: usize,
     },
+    ToggleDirFiles {
+        id: usize,
+        file_indices: Vec<usize>,
+    },
     SelectAllFiles {
         id: usize,
     },
@@ -336,6 +340,44 @@ impl EngineHandle {
                                             }
                                         }
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, None);
+                                        signal_fd(wake_raw_fd);
+                                    }
+                                    EngineCommand::ToggleDirFiles { id, file_indices } => {
+                                        let mut toast_msg = None;
+                                        if let Some(h) = session.get(TorrentIdOrHash::Id(id)) {
+                                            let total_files = h.with_metadata(|m| m.file_infos.len()).unwrap_or(0);
+                                            let valid: Vec<usize> = file_indices
+                                                .into_iter()
+                                                .filter(|&i| i < total_files)
+                                                .collect();
+                                            if !valid.is_empty() {
+                                                let mut selected: HashSet<usize> = match h.only_files() {
+                                                    Some(v) => v.into_iter().collect(),
+                                                    None => (0..total_files).collect(),
+                                                };
+                                                let all_selected = valid.iter().all(|i| selected.contains(i));
+                                                if all_selected {
+                                                    let remaining = selected
+                                                        .iter()
+                                                        .filter(|i| !valid.contains(i))
+                                                        .count();
+                                                    if remaining == 0 {
+                                                        toast_msg = Some("至少保留一个下载文件".into());
+                                                    } else {
+                                                        for i in valid {
+                                                            selected.remove(&i);
+                                                        }
+                                                        let _ = session.update_only_files(&h, &selected).await;
+                                                    }
+                                                } else {
+                                                    for i in valid {
+                                                        selected.insert(i);
+                                                    }
+                                                    let _ = session.update_only_files(&h, &selected).await;
+                                                }
+                                            }
+                                        }
+                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, toast_msg);
                                         signal_fd(wake_raw_fd);
                                     }
                                     EngineCommand::SelectAllFiles { id } => {
