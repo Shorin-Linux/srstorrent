@@ -317,6 +317,12 @@ fn main() {
                     WlEvent::PointerEnter { x, y } | WlEvent::PointerMotion { x, y } => {
                         ui.mouse_x = x;
                         ui.mouse_y = y;
+                        if ui.scroll_drag.is_some() {
+                            ui.update_scrollbar_drag(y);
+                            win.set_cursor(CursorShape::Pointer);
+                            dirty = true;
+                            continue;
+                        }
                         let cursor = ui
                             .hit_test(x, y)
                             .map(|h| h.cursor)
@@ -328,6 +334,11 @@ fn main() {
                         ui.mouse_x = -1.0;
                         ui.mouse_y = -1.0;
                         dirty = true;
+                    }
+                    WlEvent::PointerButton { button: BTN_LEFT, pressed: false } => {
+                        if ui.scroll_drag.take().is_some() {
+                            dirty = true;
+                        }
                     }
                     WlEvent::PointerAxis { dy } => {
                         if ui.scroll_add_preview_by(dy * 2.5) {
@@ -605,6 +616,7 @@ fn handle_left_click(
             if !ui.inspector_collapsed_dirs.remove(&key) {
                 ui.inspector_collapsed_dirs.insert(key);
             }
+            ui.invalidate_inspector_tree();
         }
         HitAction::SelectAllTorrentFiles(torrent_id) => {
             engine.send(EngineCommand::SelectAllFiles { id: torrent_id });
@@ -702,6 +714,7 @@ fn handle_left_click(
             {
                 f.selected = !f.selected;
             }
+            ui.rebuild_add_tree();
         }
         HitAction::ModalTogglePreviewDir(indices) => {
             if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
@@ -715,6 +728,7 @@ fn handle_left_click(
                     }
                 }
             }
+            ui.rebuild_add_tree();
         }
         HitAction::ModalToggleDirCollapse(dir_key) => {
             if let Some(Modal::Add { collapsed_dirs, .. }) = ui.modal.as_mut() {
@@ -722,6 +736,7 @@ fn handle_left_click(
                     collapsed_dirs.insert(dir_key);
                 }
             }
+            ui.rebuild_add_tree();
         }
         HitAction::ModalPreviewToggleCollapseAll => {
             ui.toggle_add_collapse_all();
@@ -732,6 +747,7 @@ fn handle_left_click(
                     f.selected = true;
                 }
             }
+            ui.rebuild_add_tree();
         }
         HitAction::ModalPreviewInvert => {
             if let Some(Modal::Add { files, .. }) = ui.modal.as_mut() {
@@ -739,6 +755,7 @@ fn handle_left_click(
                     f.selected = !f.selected;
                 }
             }
+            ui.rebuild_add_tree();
         }
         HitAction::ModalToggleBool => match ui.modal.as_mut() {
             Some(Modal::Delete { delete_files, .. }) => *delete_files = !*delete_files,
@@ -765,6 +782,10 @@ fn handle_left_click(
         HitAction::ModalCancel => {
             ui.modal = None;
         }
+        HitAction::StartScrollbarDrag(target) => {
+            ui.scroll_drag = Some(target);
+            ui.update_scrollbar_drag(ui.mouse_y);
+        }
     }
 }
 
@@ -788,6 +809,8 @@ fn confirm_modal(
             files,
             file_scroll,
             collapsed_dirs,
+            tree_rows,
+            total_dir_count,
         } => {
             let t = target.value.trim().to_string();
             if t.is_empty() {
@@ -802,6 +825,8 @@ fn confirm_modal(
                     files,
                     file_scroll,
                     collapsed_dirs,
+                    tree_rows,
+                    total_dir_count,
                 });
                 ui.set_toast("请输入磁力链接或 .torrent 文件路径");
                 return;
@@ -822,6 +847,8 @@ fn confirm_modal(
                         files,
                         file_scroll,
                         collapsed_dirs,
+                        tree_rows,
+                        total_dir_count,
                     });
                     ui.set_toast("请至少选择一个文件");
                     return;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, CloseAction, format_bytes, format_eta, format_speed};
@@ -132,6 +133,8 @@ pub enum Modal {
         files: Vec<PreviewFile>,
         file_scroll: f64,
         collapsed_dirs: HashSet<String>,
+        tree_rows: Vec<FileTreeRow>,
+        total_dir_count: usize,
     },
     Delete {
         torrent_id: usize,
@@ -161,7 +164,13 @@ pub struct ContextMenu {
     pub torrent_id: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollTarget {
+    AddPreview { track_y: f64, track_h: f64, max_s: f64 },
+    InspectorFiles { track_y: f64, track_h: f64, max_s: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum HitAction {
     None,
     OpenAdd,
@@ -202,6 +211,7 @@ pub enum HitAction {
     ModalConfirm,
     ModalSecondary,
     ModalCancel,
+    StartScrollbarDrag(ScrollTarget),
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +232,11 @@ pub struct UiState {
     pub inspector_tab: InspectorTab,
     pub inspector_scroll: f64,
     pub inspector_collapsed_dirs: HashSet<(usize, String)>,
+    inspector_tree_dirty: bool,
+    inspector_tree_tid: Option<usize>,
+    inspector_tree_sig: u64,
+    inspector_tree_rows: Arc<Vec<FileTreeRow>>,
+    pub scroll_drag: Option<ScrollTarget>,
     pub modal: Option<Modal>,
     pub context_menu: Option<ContextMenu>,
     pub main_menu_open: bool,
@@ -261,6 +276,11 @@ impl UiState {
             inspector_tab: InspectorTab::Overview,
             inspector_scroll: 0.0,
             inspector_collapsed_dirs: HashSet::new(),
+            inspector_tree_dirty: true,
+            inspector_tree_tid: None,
+            inspector_tree_sig: 0,
+            inspector_tree_rows: Arc::new(Vec::new()),
+            scroll_drag: None,
             modal: None,
             context_menu: None,
             main_menu_open: false,
@@ -335,7 +355,11 @@ impl UiState {
 
         // 2. Modal fade-in / fade-out (with closing snapshot)
         if self.modal.is_some() {
-            self.closing_modal = self.modal.clone();
+            if !matches!(self.modal, Some(Modal::Add { .. })) {
+                self.closing_modal = self.modal.clone();
+            } else {
+                self.closing_modal = None;
+            }
             if self.modal_t < 1.0 {
                 self.modal_t = (self.modal_t + dt / ANIM_IN).min(1.0);
                 if self.modal_t < 1.0 {
@@ -343,11 +367,15 @@ impl UiState {
                 }
             }
         } else if self.modal_t > 0.0 {
-            self.modal_t = (self.modal_t - dt / ANIM_OUT).max(0.0);
-            if self.modal_t > 0.0 {
-                moving = true;
+            if self.closing_modal.is_none() {
+                self.modal_t = 0.0;
             } else {
-                self.closing_modal = None;
+                self.modal_t = (self.modal_t - dt / ANIM_OUT).max(0.0);
+                if self.modal_t > 0.0 {
+                    moving = true;
+                } else {
+                    self.closing_modal = None;
+                }
             }
         }
 
@@ -523,6 +551,8 @@ impl UiState {
             files: Vec::new(),
             file_scroll: 0.0,
             collapsed_dirs: HashSet::new(),
+            tree_rows: Vec::new(),
+            total_dir_count: 0,
         });
         req
     }
@@ -537,6 +567,8 @@ impl UiState {
             files,
             file_scroll,
             collapsed_dirs,
+            tree_rows,
+            total_dir_count,
             ..
         }) = self.modal.as_mut()
         else {
@@ -550,6 +582,8 @@ impl UiState {
             files.clear();
             *file_scroll = 0.0;
             collapsed_dirs.clear();
+            tree_rows.clear();
+            *total_dir_count = 0;
             return None;
         }
         let seq = self.next_preview_seq;
@@ -561,6 +595,8 @@ impl UiState {
         files.clear();
         *file_scroll = 0.0;
         collapsed_dirs.clear();
+        tree_rows.clear();
+        *total_dir_count = 0;
         Some((seq, trimmed))
     }
 
@@ -573,6 +609,8 @@ impl UiState {
             files,
             file_scroll,
             collapsed_dirs,
+            tree_rows,
+            total_dir_count,
             ..
         }) = self.modal.as_mut()
         else {
@@ -591,29 +629,50 @@ impl UiState {
         *files = preview.files.clone();
         *file_scroll = 0.0;
         collapsed_dirs.clear();
+        *total_dir_count = collect_all_dir_keys(files.iter().map(|f| f.path.as_str())).len();
+        *tree_rows = build_file_tree(
+            files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
+            collapsed_dirs,
+        );
         true
     }
 
-    pub fn scroll_add_preview_by(&mut self, dy: f64) -> bool {
+    pub fn rebuild_add_tree(&mut self) {
         let Some(Modal::Add {
             files,
             file_scroll,
             collapsed_dirs,
+            tree_rows,
+            ..
+        }) = self.modal.as_mut()
+        else {
+            return;
+        };
+        *tree_rows = build_file_tree(
+            files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
+            collapsed_dirs,
+        );
+        let row_h = 26.0;
+        let visible_rows = tree_rows.len().min(8);
+        let max_s = ((tree_rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
+        *file_scroll = file_scroll.clamp(0.0, max_s);
+    }
+
+    pub fn scroll_add_preview_by(&mut self, dy: f64) -> bool {
+        let Some(Modal::Add {
+            file_scroll,
+            tree_rows,
             ..
         }) = self.modal.as_mut()
         else {
             return false;
         };
-        if files.is_empty() {
+        if tree_rows.is_empty() {
             return false;
         }
-        let rows = build_file_tree(
-            files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
-            collapsed_dirs,
-        );
         let row_h = 26.0;
-        let visible_rows = rows.len().min(8);
-        let max_s = ((rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
+        let visible_rows = tree_rows.len().min(8);
+        let max_s = ((tree_rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
         *file_scroll = (*file_scroll + dy).clamp(0.0, max_s);
         true
     }
@@ -623,23 +682,60 @@ impl UiState {
             files,
             file_scroll,
             collapsed_dirs,
+            tree_rows,
+            total_dir_count,
             ..
         }) = self.modal.as_mut()
         else {
             return;
         };
         let all_dirs = collect_all_dir_keys(files.iter().map(|f| f.path.as_str()));
-        if all_dirs.is_empty() {
+        *total_dir_count = all_dirs.len();
+        if *total_dir_count == 0 {
             return;
         }
-        if collapsed_dirs.len() >= all_dirs.len() {
+        if collapsed_dirs.len() >= *total_dir_count {
             collapsed_dirs.clear();
         } else {
             for k in all_dirs {
                 collapsed_dirs.insert(k);
             }
         }
+        *tree_rows = build_file_tree(
+            files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
+            collapsed_dirs,
+        );
         *file_scroll = 0.0;
+    }
+
+    pub fn invalidate_inspector_tree(&mut self) {
+        self.inspector_tree_dirty = true;
+    }
+
+    pub fn update_scrollbar_drag(&mut self, mouse_y: f64) {
+        let Some(target) = self.scroll_drag else {
+            return;
+        };
+        match target {
+            ScrollTarget::AddPreview {
+                track_y,
+                track_h,
+                max_s,
+            } => {
+                if let Some(Modal::Add { file_scroll, .. }) = self.modal.as_mut() {
+                    let ratio = ((mouse_y - track_y) / track_h.max(1.0)).clamp(0.0, 1.0);
+                    *file_scroll = ratio * max_s;
+                }
+            }
+            ScrollTarget::InspectorFiles {
+                track_y,
+                track_h,
+                max_s,
+            } => {
+                let ratio = ((mouse_y - track_y) / track_h.max(1.0)).clamp(0.0, 1.0);
+                self.inspector_scroll = ratio * max_s;
+            }
+        }
     }
 
     pub fn open_settings_modal(&mut self, cfg: &AppConfig) {
@@ -720,19 +816,30 @@ impl UiState {
             self.draw_main_menu(cr, w, lift, theme, cfg, snap, self.main_menu_open);
             cr.restore();
         }
-        if self.modal_t > 0.0
-            && let Some(modal) = self.modal.clone().or_else(|| self.closing_modal.clone())
-        {
-            let alpha = if self.modal.is_some() {
-                ease_in_cubic(self.modal_t)
+        if self.modal_t > 0.0 {
+            let is_active = self.modal.is_some();
+            let modal_opt = if is_active {
+                self.modal.take()
             } else {
-                ease_out_quad(self.modal_t)
+                self.closing_modal.take()
             };
-            let lift = (1.0 - alpha) as f64 * 8.0;
-            cr.save();
-            cr.set_alpha(alpha);
-            self.draw_modal(cr, w, h, lift, theme, &modal, self.modal.is_some());
-            cr.restore();
+            if let Some(modal) = modal_opt {
+                let alpha = if is_active {
+                    ease_in_cubic(self.modal_t)
+                } else {
+                    ease_out_quad(self.modal_t)
+                };
+                let lift = (1.0 - alpha) as f64 * 8.0;
+                cr.save();
+                cr.set_alpha(alpha);
+                self.draw_modal(cr, w, h, lift, theme, &modal, is_active);
+                cr.restore();
+                if is_active {
+                    self.modal = Some(modal);
+                } else {
+                    self.closing_modal = Some(modal);
+                }
+            }
         }
     }
 
@@ -1296,25 +1403,39 @@ impl UiState {
                 if t.files.is_empty() {
                     cr.draw_text("等待元数据解析文件列表…", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
                 } else {
-                    let collapsed: HashSet<String> = self
-                        .inspector_collapsed_dirs
-                        .iter()
-                        .filter(|(tid, _)| *tid == t.id)
-                        .map(|(_, k)| k.clone())
-                        .collect();
-                    let rows = build_file_tree(
-                        t.files
+                    let sig = fast_files_sig(&t.files);
+                    if self.inspector_tree_dirty
+                        || self.inspector_tree_tid != Some(t.id)
+                        || self.inspector_tree_sig != sig
+                    {
+                        let collapsed: HashSet<String> = self
+                            .inspector_collapsed_dirs
                             .iter()
-                            .map(|f| (f.index, f.path.as_str(), f.len, f.progress_bytes, f.selected)),
-                        &collapsed,
-                    );
+                            .filter(|(tid, _)| *tid == t.id)
+                            .map(|(_, k)| k.clone())
+                            .collect();
+                        self.inspector_tree_rows = Arc::new(build_file_tree(
+                            t.files.iter().map(|f| {
+                                (f.index, f.path.as_str(), f.len, f.progress_bytes, f.selected)
+                            }),
+                            &collapsed,
+                        ));
+                        self.inspector_tree_tid = Some(t.id);
+                        self.inspector_tree_sig = sig;
+                        self.inspector_tree_dirty = false;
+                    }
+                    let rows = Arc::clone(&self.inspector_tree_rows);
                     let has_dirs = rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
                     let row_h = 26.0;
                     let total_h = rows.len() as f64 * row_h;
                     let max_s = (total_h - body_h).max(0.0);
                     self.inspector_scroll = self.inspector_scroll.clamp(0.0, max_s);
-                    let sb_pad = if max_s > 0.0 { 12.0 } else { 0.0 };
-                    for (i, row) in rows.iter().enumerate() {
+                    let sb_pad = if max_s > 0.0 { 16.0 } else { 0.0 };
+                    let first_idx = (self.inspector_scroll / row_h).floor().max(0.0) as usize;
+                    let last_idx = ((self.inspector_scroll + body_h) / row_h).ceil().max(0.0) as usize;
+                    let end_idx = last_idx.min(rows.len());
+                    for (i, row) in rows[first_idx..end_idx].iter().enumerate() {
+                        let i = first_idx + i;
                         let ry = body_y + i as f64 * row_h - self.inspector_scroll;
                         if ry + row_h < body_y || ry > body_y + body_h {
                             continue;
@@ -1449,7 +1570,22 @@ impl UiState {
                         }
                     }
                     if max_s > 0.0 {
-                        draw_thin_scrollbar(cr, w - 10.0, body_y + 2.0, body_h - 4.0, self.inspector_scroll, total_h, theme);
+                        let sb_x = w - 11.0;
+                        let track_y = body_y + 2.0;
+                        let track_h = body_h - 4.0;
+                        let sb_hit = Rect::new(sb_x - 5.0, track_y, 16.0, track_h);
+                        let active = matches!(self.scroll_drag, Some(ScrollTarget::InspectorFiles { .. }))
+                            || sb_hit.contains(self.mouse_x, self.mouse_y);
+                        draw_thin_scrollbar(cr, sb_x, track_y, track_h, self.inspector_scroll, total_h, active, theme);
+                        self.push_hit(
+                            sb_hit,
+                            HitAction::StartScrollbarDrag(ScrollTarget::InspectorFiles {
+                                track_y,
+                                track_h,
+                                max_s,
+                            }),
+                            CursorShape::Pointer,
+                        );
                     }
                 }
             }
@@ -1758,19 +1894,13 @@ impl UiState {
                 files,
                 file_scroll,
                 collapsed_dirs,
+                tree_rows,
+                total_dir_count,
                 ..
             } => {
                 let mw = 580.0_f64.min(w - 32.0);
                 let has_files = !files.is_empty();
-                let tree_rows = if has_files {
-                    build_file_tree(
-                        files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
-                        collapsed_dirs,
-                    )
-                } else {
-                    Vec::new()
-                };
-                let has_dirs = tree_rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
+                let has_dirs = *total_dir_count > 0;
                 let file_row_h = 26.0;
                 let visible_rows = tree_rows.len().min(8);
                 let preview_block_h = if has_files {
@@ -1831,8 +1961,7 @@ impl UiState {
                     ];
                     if has_dirs {
                         let col_r = Rect::new(all_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
-                        let all_dir_count = collect_all_dir_keys(files.iter().map(|f| f.path.as_str())).len();
-                        let col_lbl = if collapsed_dirs.len() >= all_dir_count { "展开" } else { "折叠" };
+                        let col_lbl = if collapsed_dirs.len() >= *total_dir_count { "展开" } else { "折叠" };
                         hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
                     }
                     for (r, lbl, act) in hdr_btns {
@@ -1852,11 +1981,15 @@ impl UiState {
                     let total_h = tree_rows.len() as f64 * file_row_h;
                     let max_s = (total_h - list_h).max(0.0);
                     let scroll = file_scroll.clamp(0.0, max_s);
-                    let sb_pad = if max_s > 0.0 { 11.0 } else { 0.0 };
+                    let sb_pad = if max_s > 0.0 { 16.0 } else { 0.0 };
 
                     cr.save();
                     cr.clip_rect(box_r.x + 2.0, list_top, box_r.w - 4.0, list_h);
-                    for (i, row) in tree_rows.iter().enumerate() {
+                    let first_idx = (scroll / file_row_h).floor().max(0.0) as usize;
+                    let last_idx = ((scroll + list_h) / file_row_h).ceil().max(0.0) as usize;
+                    let end_idx = last_idx.min(tree_rows.len());
+                    for (i, row) in tree_rows[first_idx..end_idx].iter().enumerate() {
+                        let i = first_idx + i;
                         let ry = list_top + i as f64 * file_row_h - scroll;
                         if ry + file_row_h < list_top || ry > list_top + list_h {
                             continue;
@@ -1967,7 +2100,24 @@ impl UiState {
                         }
                     }
                     if max_s > 0.0 {
-                        draw_thin_scrollbar(cr, box_r.x + box_r.w - 8.0, list_top + 2.0, list_h - 4.0, scroll, total_h, theme);
+                        let sb_x = box_r.x + box_r.w - 11.0;
+                        let track_y = list_top + 2.0;
+                        let track_h = list_h - 4.0;
+                        let sb_hit = Rect::new(sb_x - 5.0, track_y, 16.0, track_h);
+                        let active = matches!(self.scroll_drag, Some(ScrollTarget::AddPreview { .. }))
+                            || (interactive && sb_hit.contains(self.mouse_x, self.mouse_y));
+                        draw_thin_scrollbar(cr, sb_x, track_y, track_h, scroll, total_h, active, theme);
+                        if interactive {
+                            self.push_hit(
+                                sb_hit,
+                                HitAction::StartScrollbarDrag(ScrollTarget::AddPreview {
+                                    track_y,
+                                    track_h,
+                                    max_s,
+                                }),
+                                CursorShape::Pointer,
+                            );
+                        }
                     }
                     cr.restore();
                     cur_y += preview_block_h + 14.0;
@@ -2468,7 +2618,8 @@ enum CheckState {
     Checked,
 }
 
-enum FileTreeRow {
+#[derive(Clone, Debug)]
+pub enum FileTreeRow {
     Dir {
         key: String,
         name: String,
@@ -2704,15 +2855,34 @@ fn draw_thin_scrollbar(
     track_h: f64,
     scroll: f64,
     total_h: f64,
+    active: bool,
     theme: &Theme,
 ) {
     if total_h <= track_h || track_h <= 8.0 {
         return;
     }
-    let thumb_h = ((track_h / total_h) * track_h).clamp(22.0, track_h);
+    let thumb_h = ((track_h / total_h) * track_h).clamp(24.0, track_h);
     let max_s = (total_h - track_h).max(1.0);
     let ratio = (scroll / max_s).clamp(0.0, 1.0);
     let thumb_y = track_y + ratio * (track_h - thumb_h);
-    cr.fill_rounded_rect(x, track_y, 4.0, track_h, 2.0, theme.border_subtle.with_alpha(90));
-    cr.fill_rounded_rect(x, thumb_y, 4.0, thumb_h, 2.0, theme.text_muted.with_alpha(170));
+    let w = if active { 6.0 } else { 5.0 };
+    let bx = if active { x - 0.5 } else { x };
+    cr.fill_rounded_rect(bx, track_y, w, track_h, w * 0.5, theme.border_subtle.with_alpha(if active { 140 } else { 95 }));
+    let thumb_col = if active {
+        theme.accent.with_alpha(220)
+    } else {
+        theme.text_muted.with_alpha(185)
+    };
+    cr.fill_rounded_rect(bx, thumb_y, w, thumb_h, w * 0.5, thumb_col);
+}
+
+fn fast_files_sig(files: &[crate::engine::TorrentFileEntry]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    files.len().hash(&mut h);
+    for f in files {
+        f.selected.hash(&mut h);
+        (f.progress_bytes >> 14).hash(&mut h);
+    }
+    h.finish()
 }
