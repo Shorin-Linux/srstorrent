@@ -591,12 +591,6 @@ impl UiState {
         *files = preview.files.clone();
         *file_scroll = 0.0;
         collapsed_dirs.clear();
-        // For large multi-folder packs (>16 files), start with subdirectories collapsed for easy scanning
-        if files.len() > 16 {
-            for key in collect_all_dir_keys(files.iter().map(|f| f.path.as_str())) {
-                collapsed_dirs.insert(key);
-            }
-        }
         true
     }
 
