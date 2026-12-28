@@ -93,6 +93,7 @@ pub enum InspectorTab {
 pub struct TextField {
     pub value: String,
     pub preedit: String,
+    pub selected_all: bool,
 }
 
 impl TextField {
@@ -100,6 +101,7 @@ impl TextField {
         Self {
             value: v.into(),
             preedit: String::new(),
+            selected_all: false,
         }
     }
 
@@ -111,11 +113,36 @@ impl TextField {
         }
     }
 
+    pub fn select_all(&mut self) {
+        if !self.value.is_empty() {
+            self.selected_all = true;
+        }
+    }
+
+    pub fn deselect(&mut self) {
+        self.selected_all = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.value.clear();
+        self.preedit.clear();
+        self.selected_all = false;
+    }
+
     pub fn backspace(&mut self) {
-        self.value.pop();
+        if self.selected_all {
+            self.value.clear();
+            self.selected_all = false;
+        } else {
+            self.value.pop();
+        }
     }
 
     pub fn push_str(&mut self, s: &str) {
+        if self.selected_all {
+            self.value.clear();
+            self.selected_all = false;
+        }
         self.value.push_str(s);
     }
 }
@@ -599,6 +626,30 @@ impl UiState {
         Some((seq, trimmed))
     }
 
+    pub fn invalidate_add_preview(&mut self) {
+        if let Some(Modal::Add {
+            preview_loading,
+            preview_name,
+            preview_error,
+            files,
+            file_scroll,
+            collapsed_dirs,
+            tree_rows,
+            total_dir_count,
+            ..
+        }) = self.modal.as_mut()
+        {
+            *preview_loading = false;
+            *preview_name = None;
+            *preview_error = None;
+            files.clear();
+            *file_scroll = 0.0;
+            collapsed_dirs.clear();
+            tree_rows.clear();
+            *total_dir_count = 0;
+        }
+    }
+
     pub fn apply_preview(&mut self, preview: &TorrentPreview) -> bool {
         let Some(Modal::Add {
             preview_seq,
@@ -839,6 +890,29 @@ impl UiState {
                     self.closing_modal = Some(modal);
                 }
             }
+            if let Some(toast) = self.active_toast() {
+                let alpha = self.toast_alpha();
+                let (tw, _) = cr.measure_text(toast, &theme.font_family, 12.5, false);
+                let pill_w = (tw + 28.0).min(w - 40.0);
+                let pill_h = 34.0;
+                let px = (w - pill_w) * 0.5;
+                let py = h - pill_h - 22.0;
+                cr.save();
+                cr.set_alpha(alpha);
+                cr.fill_rounded_rect(px, py, pill_w, pill_h, 9.0, theme.surface);
+                cr.stroke_rounded_rect(px + 0.5, py + 0.5, pill_w - 1.0, pill_h - 1.0, 9.0, 1.0, theme.border);
+                cr.draw_text_vcentered(
+                    toast,
+                    px + 14.0,
+                    py + pill_h * 0.5,
+                    &theme.font_family,
+                    12.5,
+                    theme.text,
+                    false,
+                    Some(pill_w - 28.0),
+                );
+                cr.restore();
+            }
         }
     }
 
@@ -952,6 +1026,18 @@ impl UiState {
                     );
                 }
             } else {
+                if self.search_focused && self.search.selected_all {
+                    let (tw, _) = cr.measure_text(&search_disp, &theme.font_family, 13.0, false);
+                    let sel_w = tw.min(search_rect.w - 36.0);
+                    cr.fill_rounded_rect(
+                        search_rect.x + 8.0,
+                        search_rect.y + 6.0,
+                        sel_w + 4.0,
+                        search_rect.h - 12.0,
+                        3.0,
+                        theme.accent.with_alpha(72),
+                    );
+                }
                 cr.draw_text_vcentered(
                     &search_disp,
                     search_rect.x + 10.0,
@@ -974,7 +1060,7 @@ impl UiState {
                 );
                 self.push_hit(clr, HitAction::ClearSearch, CursorShape::Pointer);
             }
-            if self.search_focused {
+            if self.search_focused && !self.search.selected_all {
                 let (tw, _) = if search_disp.is_empty() {
                     (0.0, 0.0)
                 } else {
@@ -1620,7 +1706,9 @@ impl UiState {
         cr.fill_rect(0.0, y, w, STATUS_H, theme.header_bg);
         cr.fill_rect(0.0, y, w, 1.0, theme.border_subtle);
 
-        if let Some(toast) = self.active_toast() {
+        if self.modal_t == 0.0
+            && let Some(toast) = self.active_toast()
+        {
             cr.save();
             cr.set_alpha(self.toast_alpha());
             cr.draw_text_vcentered(
@@ -1717,7 +1805,7 @@ impl UiState {
         entries.push(Entry::Divider);
         entries.push(Entry::Item("设置", "Ctrl+,", HitAction::OpenSettings, false));
         entries.push(Entry::Item("快捷键", "F1", HitAction::OpenShortcuts, false));
-        entries.push(Entry::Item("关于 srstorrent", "", HitAction::OpenAbout, false));
+        entries.push(Entry::Item("关于 种子下载器", "", HitAction::OpenAbout, false));
         entries.push(Entry::Divider);
         entries.push(Entry::Item("退出", "Ctrl+Q", HitAction::QuitApp, true));
 
@@ -2162,13 +2250,28 @@ impl UiState {
                 self.push_hit(dir_r, HitAction::ModalBrowseDir, CursorShape::Pointer);
 
                 // Bottom buttons
-                let ok_label = if *preview_loading { "直接下载" } else { "开始下载" };
+                let has_error = preview_error.is_some();
+                let ok_label = if *preview_loading {
+                    "直接下载"
+                } else if has_error {
+                    "解析失败"
+                } else if files.is_empty() {
+                    "解析文件"
+                } else {
+                    "开始下载"
+                };
                 let ok_r = Rect::new(mx + mw - 108.0, my + mh - 48.0, 88.0, 34.0);
                 let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
                 self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(cr, ok_r, ok_label, true, false, theme);
                 self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
-                self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
+                if has_error {
+                    cr.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 7.0, theme.card);
+                    cr.stroke_rounded_rect(ok_r.x + 0.5, ok_r.y + 0.5, ok_r.w - 1.0, ok_r.h - 1.0, 7.0, 1.0, theme.border_subtle);
+                    cr.draw_text_centered(ok_label, ok_r.x + ok_r.w * 0.5, ok_r.y + ok_r.h * 0.5, &theme.font_family, 13.0, theme.text_muted, false);
+                } else {
+                    self.draw_button(cr, ok_r, ok_label, true, false, theme);
+                    self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
+                }
             }
             Modal::Delete {
                 name,
@@ -2364,14 +2467,14 @@ impl UiState {
                 let mh = 236.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "关于 srstorrent", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, "关于 种子下载器", theme);
 
                 let cx = mx + mw * 0.5;
                 cr.fill_rounded_rect(cx - 24.0, my + 56.0, 48.0, 48.0, 12.0, theme.card);
                 cr.stroke_rounded_rect(cx - 23.5, my + 56.5, 47.0, 47.0, 12.0, 1.0, theme.border_subtle);
                 draw_down_arrow(cr, cx, my + 80.0, 11.0, theme.accent);
 
-                let ver = format!("srstorrent  {}", env!("CARGO_PKG_VERSION"));
+                let ver = format!("种子下载器  {}", env!("CARGO_PKG_VERSION"));
                 cr.draw_text_centered(&ver, cx, my + 124.0, &theme.font_family, 14.5, theme.text, true);
                 cr.draw_text_centered(
                     "轻量、极速的 Wayland 原生 BitTorrent 客户端",
@@ -2442,6 +2545,18 @@ impl UiState {
                 );
             }
         } else {
+            if focused && field.selected_all {
+                let (tw, _) = cr.measure_text(&text, &theme.font_family, 13.0, false);
+                let sel_w = tw.min(r.w - 20.0);
+                cr.fill_rounded_rect(
+                    r.x + 8.0,
+                    r.y + 6.0,
+                    sel_w + 4.0,
+                    r.h - 12.0,
+                    3.0,
+                    theme.accent.with_alpha(72),
+                );
+            }
             cr.draw_text_vcentered(
                 &text,
                 r.x + 10.0,
@@ -2453,7 +2568,7 @@ impl UiState {
                 Some(r.w - 20.0),
             );
         }
-        if focused {
+        if focused && !field.selected_all {
             let (tw, _) = if text.is_empty() {
                 (0.0, 0.0)
             } else {

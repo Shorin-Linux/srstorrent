@@ -32,7 +32,7 @@ impl ksni::Tray for SrsTray {
     }
 
     fn title(&self) -> String {
-        "srstorrent".into()
+        "种子下载器".into()
     }
 
     fn icon_name(&self) -> String {
@@ -67,7 +67,7 @@ impl ksni::Tray for SrsTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "退出 srstorrent".into(),
+                label: "退出种子下载器".into(),
                 activate: Box::new(|this: &mut Self, _| this.emit(TrayEvent::Quit)),
                 ..Default::default()
             }

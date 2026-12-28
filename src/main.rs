@@ -116,7 +116,7 @@ fn main() {
     let mut window: Option<WaylandWindow> = if cli.minimized {
         None
     } else {
-        match WaylandWindow::connect("srstorrent", "srstorrent", cfg.window_width, cfg.window_height) {
+        match WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
             Ok(mut w) => {
                 // Present frame 1 immediately before spinning up BT engine / IPC / D-Bus tray
                 // so the window maps on screen with minimal latency.
@@ -179,7 +179,7 @@ fn main() {
             match cmd {
                 IpcCommand::Show => {
                     if window.is_none() {
-                        if let Ok(w) = WaylandWindow::connect("srstorrent", "srstorrent", cfg.window_width, cfg.window_height) {
+                        if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
                         }
                     }
@@ -201,7 +201,7 @@ fn main() {
                         }
                     }
                     if window.is_none() {
-                        if let Ok(w) = WaylandWindow::connect("srstorrent", "srstorrent", cfg.window_width, cfg.window_height) {
+                        if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
                         }
                     }
@@ -219,7 +219,7 @@ fn main() {
                 TrayEvent::ToggleWindow => {
                     if window.is_some() {
                         window = None;
-                    } else if let Ok(w) = WaylandWindow::connect("srstorrent", "srstorrent", cfg.window_width, cfg.window_height) {
+                    } else if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                         window = Some(w);
                         dirty = true;
                     }
@@ -267,9 +267,9 @@ fn main() {
             }
             if dirty && win.can_present() {
                 let title = if snap.total_down_bps > 0 {
-                    format!("srstorrent — ↓ {}", config::format_speed(snap.total_down_bps))
+                    format!("种子下载器 — ↓ {}", config::format_speed(snap.total_down_bps))
                 } else {
-                    "srstorrent".to_string()
+                    "种子下载器".to_string()
                 };
                 win.set_title(&title);
                 if let Err(e) = win.present(Region::FULL, |cr, w, h| {
@@ -667,6 +667,9 @@ fn handle_left_click(
             }
         }
         HitAction::ModalFocus(f) => {
+            if let Some(field) = active_modal_field(ui.modal.as_mut()) {
+                field.deselect();
+            }
             if let Some(Modal::Add { focus, .. } | Modal::Settings { focus, .. }) = ui.modal.as_mut() {
                 *focus = f;
             }
@@ -824,6 +827,43 @@ fn confirm_modal(
                 ui.set_toast("请输入磁力链接或 .torrent 文件路径");
                 return;
             }
+            if preview_error.is_some() {
+                ui.modal = Some(Modal::Add {
+                    target,
+                    save_dir,
+                    focus,
+                    preview_seq,
+                    preview_loading,
+                    preview_name,
+                    preview_error,
+                    files,
+                    file_scroll,
+                    collapsed_dirs,
+                    tree_rows,
+                    total_dir_count,
+                });
+                return;
+            }
+            if files.is_empty() && !preview_loading {
+                ui.modal = Some(Modal::Add {
+                    target,
+                    save_dir,
+                    focus,
+                    preview_seq,
+                    preview_loading,
+                    preview_name,
+                    preview_error,
+                    files,
+                    file_scroll,
+                    collapsed_dirs,
+                    tree_rows,
+                    total_dir_count,
+                });
+                if let Some((seq, target_str)) = ui.trigger_add_preview() {
+                    engine.send(EngineCommand::Inspect { seq, target: target_str });
+                }
+                return;
+            }
             let only_files = if files.is_empty() {
                 None
             } else {
@@ -949,10 +989,28 @@ fn handle_key(
             return;
         }
         if sym == XKB_TAB {
+            if let Some(field) = active_modal_field(ui.modal.as_mut()) {
+                field.deselect();
+            }
             match ui.modal.as_mut() {
                 Some(Modal::Add { focus, .. }) => *focus = (*focus + 1) % 2,
                 Some(Modal::Settings { focus, .. }) => *focus = (*focus + 1) % 5,
                 _ => {}
+            }
+            return;
+        }
+        if ctrl && sym_is_ascii(sym, b'a') {
+            if let Some(field) = active_modal_field(ui.modal.as_mut()) {
+                field.select_all();
+            }
+            return;
+        }
+        if ctrl && sym_is_ascii(sym, b'u') {
+            if let Some(field) = active_modal_field(ui.modal.as_mut()) {
+                field.clear();
+                if matches!(ui.modal, Some(Modal::Add { focus: 0, .. })) {
+                    ui.invalidate_add_preview();
+                }
             }
             return;
         }
@@ -969,15 +1027,27 @@ fn handle_key(
             }
             return;
         }
-        if sym == XKB_BACKSPACE {
+        if sym == XKB_BACKSPACE || sym == XKB_DELETE {
             if let Some(field) = active_modal_field(ui.modal.as_mut()) {
-                field.backspace();
+                if sym == XKB_DELETE {
+                    if field.selected_all {
+                        field.clear();
+                    }
+                } else {
+                    field.backspace();
+                }
+                if matches!(ui.modal, Some(Modal::Add { focus: 0, .. })) {
+                    ui.invalidate_add_preview();
+                }
             }
             return;
         }
         if !ctrl && !utf8.is_empty() && !utf8.chars().all(|c| c.is_control()) {
             if let Some(field) = active_modal_field(ui.modal.as_mut()) {
                 field.push_str(utf8);
+                if matches!(ui.modal, Some(Modal::Add { focus: 0, .. })) {
+                    ui.invalidate_add_preview();
+                }
             }
         }
         return;
@@ -987,8 +1057,15 @@ fn handle_key(
     if ui.search_focused {
         if sym == XKB_RETURN || sym == XKB_KP_ENTER {
             ui.search_focused = false;
+            ui.search.deselect();
+        } else if ctrl && sym_is_ascii(sym, b'a') {
+            ui.search.select_all();
+        } else if ctrl && sym_is_ascii(sym, b'u') {
+            ui.search.clear();
         } else if sym == XKB_BACKSPACE {
             ui.search.backspace();
+        } else if sym == XKB_DELETE && ui.search.selected_all {
+            ui.search.clear();
         } else if ctrl && sym_is_ascii(sym, b'v') {
             if let Some(clip) = win.read_clipboard() {
                 ui.search.push_str(&clip);
