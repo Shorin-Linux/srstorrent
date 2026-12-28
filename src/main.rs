@@ -377,6 +377,7 @@ fn main() {
                             }
                         } else if button == BTN_LEFT {
                             handle_left_click(
+                                win,
                                 &mut ui,
                                 &mut cfg,
                                 &cfg_dir,
@@ -397,6 +398,7 @@ fn main() {
                         ..
                     } => {
                         handle_key(
+                            win,
                             sym,
                             &utf8,
                             ctrl,
@@ -473,7 +475,9 @@ fn main() {
     engine.shutdown();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_left_click(
+    win: &WaylandWindow,
     ui: &mut UiState,
     cfg: &mut AppConfig,
     cfg_dir: &PathBuf,
@@ -502,7 +506,7 @@ fn handle_left_click(
     match hit.action {
         HitAction::None => {}
         HitAction::OpenAdd => {
-            let clip = read_clipboard().filter(|s| s.starts_with("magnet:?"));
+            let clip = win.read_clipboard().filter(|s| s.starts_with("magnet:?"));
             if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, clip) {
                 engine.send(EngineCommand::Inspect { seq, target });
             }
@@ -651,7 +655,7 @@ fn handle_left_click(
         }
         HitAction::ModalPasteTarget => {
             if let Some(Modal::Add { target, .. }) = ui.modal.as_mut()
-                && let Some(clip) = read_clipboard()
+                && let Some(clip) = win.read_clipboard()
             {
                 target.value = clip;
                 target.preedit.clear();
@@ -851,6 +855,7 @@ fn confirm_modal(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_key(
+    win: &WaylandWindow,
     sym: u32,
     utf8: &str,
     ctrl: bool,
@@ -899,8 +904,8 @@ fn handle_key(
             }
             return;
         }
-        if ctrl && (utf8 == "v" || utf8 == "V") {
-            if let Some(clip) = read_clipboard()
+        if ctrl && sym_is_ascii(sym, b'v') {
+            if let Some(clip) = win.read_clipboard()
                 && let Some(field) = active_modal_field(ui.modal.as_mut())
             {
                 field.push_str(&clip);
@@ -932,8 +937,8 @@ fn handle_key(
             ui.search_focused = false;
         } else if sym == XKB_BACKSPACE {
             ui.search.backspace();
-        } else if ctrl && (utf8 == "v" || utf8 == "V") {
-            if let Some(clip) = read_clipboard() {
+        } else if ctrl && sym_is_ascii(sym, b'v') {
+            if let Some(clip) = win.read_clipboard() {
                 ui.search.push_str(&clip);
             }
         } else if !ctrl && !utf8.is_empty() && !utf8.chars().all(|c| c.is_control()) {
@@ -944,22 +949,20 @@ fn handle_key(
 
     // Global & vim-like shortcuts
     if ctrl {
-        match utf8 {
-            "v" | "V" => {
-                if let Some(clip) = read_clipboard() {
-                    if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(clip)) {
-                        engine.send(EngineCommand::Inspect { seq, target });
-                    }
-                } else {
-                    ui.set_toast("剪贴板为空");
+        if sym_is_ascii(sym, b'v') {
+            if let Some(clip) = win.read_clipboard() {
+                if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(clip)) {
+                    engine.send(EngineCommand::Inspect { seq, target });
                 }
+            } else {
+                ui.set_toast("剪贴板为空");
             }
-            "o" | "O" => {
-                let _ = ui.open_add_modal(&cfg.download_dir, None);
-            }
-            "q" | "Q" => *running = false,
-            "," => ui.open_settings_modal(cfg),
-            _ => {}
+        } else if sym_is_ascii(sym, b'o') {
+            let _ = ui.open_add_modal(&cfg.download_dir, None);
+        } else if sym_is_ascii(sym, b'q') {
+            *running = false;
+        } else if sym == b',' as u32 {
+            ui.open_settings_modal(cfg);
         }
         return;
     }
@@ -1089,18 +1092,8 @@ fn apply_ime(ui: &mut UiState, preedit: Option<String>, commit: Option<String>) 
     }
 }
 
-fn read_clipboard() -> Option<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+fn sym_is_ascii(sym: u32, lower: u8) -> bool {
+    sym == lower as u32 || sym == lower.to_ascii_uppercase() as u32
 }
 
 fn copy_to_clipboard(text: &str) {

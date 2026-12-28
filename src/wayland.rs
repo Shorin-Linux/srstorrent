@@ -226,7 +226,7 @@ impl Drop for ShmSlot {
     }
 }
 
-struct DndOffer {
+struct DataOfferEntry {
     offer: wl_data_offer::WlDataOffer,
     mimes: Vec<String>,
 }
@@ -246,7 +246,9 @@ struct SeatEntry {
     ime_rect: Option<(i32, i32, i32, i32)>,
     repeat: Option<(u32, Instant)>,
     rate: (u64, u64),
-    dnd_offer: Option<DndOffer>,
+    pending_offers: Vec<DataOfferEntry>,
+    clip_offer: Option<DataOfferEntry>,
+    dnd_offer: Option<DataOfferEntry>,
     dnd_serial: u32,
 }
 
@@ -267,6 +269,8 @@ impl SeatEntry {
             ime_rect: None,
             repeat: None,
             rate: (25, 600),
+            pending_offers: Vec::new(),
+            clip_offer: None,
             dnd_offer: None,
             dnd_serial: 0,
         }
@@ -488,6 +492,24 @@ impl WaylandWindow {
         if let Some(tl) = self.state.xdg_toplevel.as_ref() {
             tl.set_title(title.to_string());
         }
+    }
+
+    pub fn read_clipboard(&self) -> Option<String> {
+        for entry in &self.state.seats {
+            let Some(clip) = entry.clip_offer.as_ref() else {
+                continue;
+            };
+            let Some(mime) = pick_text_mime(&clip.mimes) else {
+                continue;
+            };
+            if let Some(text) = read_offer_text(&clip.offer, mime, &self.conn) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
     }
 
     pub fn set_cursor(&mut self, shape: CursorShape) {
@@ -1134,6 +1156,16 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WlState {
     ) {
         if let wl_data_offer::Event::Offer { mime_type } = event {
             for entry in &mut state.seats {
+                if let Some(p) = entry.pending_offers.iter_mut().find(|o| o.offer == *offer) {
+                    p.mimes.push(mime_type);
+                    break;
+                }
+                if let Some(clip) = entry.clip_offer.as_mut()
+                    && clip.offer == *offer
+                {
+                    clip.mimes.push(mime_type);
+                    break;
+                }
                 if let Some(dnd) = entry.dnd_offer.as_mut()
                     && dnd.offer == *offer
                 {
@@ -1163,39 +1195,50 @@ impl Dispatch<wl_data_device::WlDataDevice, usize> for WlState {
         };
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                if let Some(old) = entry.dnd_offer.take() {
-                    old.offer.destroy();
-                }
-                entry.dnd_offer = Some(DndOffer {
+                entry.pending_offers.push(DataOfferEntry {
                     offer: id,
                     mimes: Vec::new(),
                 });
             }
             wl_data_device::Event::Selection { id } => {
-                // Clipboard selection is handled via wl-paste; drop selection offers cleanly
-                // so they do not interfere with drag-and-drop offers.
+                if let Some(old) = entry.clip_offer.take() {
+                    old.offer.destroy();
+                }
                 if let Some(sel) = id {
-                    if entry.dnd_offer.as_ref().is_some_and(|d| d.offer == sel) {
-                        entry.dnd_offer = None;
-                    }
-                    sel.destroy();
+                    let offer_entry = entry
+                        .pending_offers
+                        .iter()
+                        .position(|o| o.offer == sel)
+                        .map(|i| entry.pending_offers.remove(i))
+                        .unwrap_or(DataOfferEntry {
+                            offer: sel,
+                            mimes: Vec::new(),
+                        });
+                    entry.clip_offer = Some(offer_entry);
                 }
             }
             wl_data_device::Event::Enter { serial, id, .. } => {
                 entry.dnd_serial = serial;
+                if let Some(old) = entry.dnd_offer.take() {
+                    old.offer.destroy();
+                }
                 if let Some(offer) = id {
-                    let chosen = entry.dnd_offer.as_ref().and_then(|d| {
-                        if d.offer == offer {
-                            pick_dnd_mime(&d.mimes)
-                        } else {
-                            None
-                        }
-                    });
-                    offer.accept(serial, chosen.map(str::to_string));
-                    offer.set_actions(
+                    let offer_entry = entry
+                        .pending_offers
+                        .iter()
+                        .position(|o| o.offer == offer)
+                        .map(|i| entry.pending_offers.remove(i))
+                        .unwrap_or(DataOfferEntry {
+                            offer,
+                            mimes: Vec::new(),
+                        });
+                    let chosen = pick_dnd_mime(&offer_entry.mimes);
+                    offer_entry.offer.accept(serial, chosen.map(str::to_string));
+                    offer_entry.offer.set_actions(
                         wl_data_device_manager::DndAction::Copy,
                         wl_data_device_manager::DndAction::Copy,
                     );
+                    entry.dnd_offer = Some(offer_entry);
                 }
             }
             wl_data_device::Event::Leave => {
@@ -1219,6 +1262,80 @@ impl Dispatch<wl_data_device::WlDataDevice, usize> for WlState {
             _ => {}
         }
     }
+}
+
+fn pick_text_mime(mimes: &[String]) -> Option<&str> {
+    for preferred in [
+        "text/plain;charset=utf-8",
+        "text/plain",
+        "UTF8_STRING",
+        "STRING",
+    ] {
+        if let Some(m) = mimes.iter().find(|m| m.as_str() == preferred) {
+            return Some(m.as_str());
+        }
+    }
+    mimes
+        .iter()
+        .find(|m| m.starts_with("text/plain"))
+        .map(String::as_str)
+}
+
+fn read_offer_text(
+    offer: &wl_data_offer::WlDataOffer,
+    mime: &str,
+    conn: &Connection,
+) -> Option<String> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return None;
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    offer.receive(mime.to_string(), write_fd.as_fd());
+    drop(write_fd);
+    let _ = conn.flush();
+
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_millis(500);
+    const MAX_CLIP_BYTES: usize = 1024 * 1024;
+    loop {
+        let now = Instant::now();
+        if now >= deadline || bytes.len() >= MAX_CLIP_BYTES {
+            break;
+        }
+        let remaining_ms = (deadline - now).as_millis().min(500) as i32;
+        let mut pfd = libc::pollfd {
+            fd: read_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if rc <= 0 {
+            break;
+        }
+        let n = unsafe {
+            libc::read(
+                read_fd.as_raw_fd(),
+                chunk.as_mut_ptr().cast(),
+                chunk.len().min(MAX_CLIP_BYTES - bytes.len()),
+            )
+        };
+        if n > 0 {
+            bytes.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock
+                && err.kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 fn pick_dnd_mime(mimes: &[String]) -> Option<&'static str> {
