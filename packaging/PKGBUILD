@@ -1,0 +1,47 @@
+# Maintainer: shorin
+pkgname=srstorrent
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Ultra-lightweight, Wayland-native BitTorrent client'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'openssl' 'hicolor-icon-theme')
+makedepends=('cargo' 'git')
+optdepends=('wl-clipboard: paste magnet links and copy links'
+            'libnotify: desktop download completion notifications'
+            'bowu: open download directory'
+            'zenity: file and folder picker dialogs'
+            'kdialog: file and folder picker dialogs instead of zenity')
+source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")
+sha256sums=('SKIP')
+options=('!debug')
+
+pkgver() {
+  cd "$pkgname"
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/srstorrent -t "$pkgdir/usr/bin"
+  install -Dm644 packaging/srstorrent.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 packaging/srstorrent.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}
