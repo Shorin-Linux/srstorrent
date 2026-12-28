@@ -1645,17 +1645,21 @@ impl UiState {
                         None,
                     );
                     if !right_hint.is_empty() {
-                        let (hw, _) = cr.measure_text(right_hint, &theme.font_family, 11.5, right_hint == "✓");
-                        cr.draw_text_vcentered(
-                            right_hint,
-                            r.x + r.w - hw - 10.0,
-                            r.y + r.h * 0.5,
-                            &theme.font_family,
-                            11.5,
-                            if right_hint == "✓" { theme.accent } else { theme.text_muted },
-                            right_hint == "✓",
-                            None,
-                        );
+                        if right_hint == "✓" {
+                            draw_checkmark(cr, r.x + r.w - 16.0, r.y + r.h * 0.5, 9.0, theme.accent);
+                        } else {
+                            let (hw, _) = cr.measure_text(right_hint, &theme.font_family, 11.5, false);
+                            cr.draw_text_vcentered(
+                                right_hint,
+                                r.x + r.w - hw - 10.0,
+                                r.y + r.h * 0.5,
+                                &theme.font_family,
+                                11.5,
+                                theme.text_muted,
+                                false,
+                                None,
+                            );
+                        }
                     }
                     if interactive {
                         self.push_hit(r, action, CursorShape::Pointer);
@@ -2320,7 +2324,7 @@ impl UiState {
     fn draw_checkbox(&self, cr: &Context, x: f64, y: f64, checked: bool, label: &str, theme: &Theme) {
         if checked {
             cr.fill_rounded_rect(x, y, 16.0, 16.0, 4.0, theme.accent);
-            cr.draw_text_centered("✓", x + 8.0, y + 8.0, &theme.font_family, 11.0, theme.accent_fg, true);
+            draw_checkmark(cr, x + 8.0, y + 8.0, 8.5, theme.accent_fg);
         } else {
             cr.stroke_rounded_rect(x + 0.5, y + 0.5, 15.0, 15.0, 4.0, 1.3, theme.text_muted);
         }
@@ -2655,7 +2659,7 @@ fn draw_tristate_checkbox(cr: &Context, cb: Rect, state: CheckState, theme: &The
     match state {
         CheckState::Checked => {
             cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent);
-            cr.draw_text_centered("✓", cb.x + cb.w * 0.5, cb.y + cb.h * 0.5, &theme.font_family, 10.5, theme.accent_fg, true);
+            draw_checkmark(cr, cb.x + cb.w * 0.5, cb.y + cb.h * 0.5, 8.2, theme.accent_fg);
         }
         CheckState::Partial => {
             cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent.with_alpha(210));
@@ -2665,6 +2669,19 @@ fn draw_tristate_checkbox(cr: &Context, cb: Rect, state: CheckState, theme: &The
             cr.stroke_rounded_rect(cb.x + 0.5, cb.y + 0.5, cb.w - 1.0, cb.h - 1.0, 4.0, 1.2, theme.text_muted);
         }
     }
+}
+
+fn draw_checkmark(cr: &Context, cx: f64, cy: f64, s: f64, col: Rgba) {
+    cr.save();
+    cr.set_color(col);
+    cr.set_line_width(1.9);
+    cr.set_round_caps();
+    cr.new_path();
+    cr.move_to(cx - s * 0.45, cy + s * 0.02);
+    cr.line_to(cx - s * 0.12, cy + s * 0.36);
+    cr.line_to(cx + s * 0.48, cy - s * 0.34);
+    cr.stroke();
+    cr.restore();
 }
 
 fn draw_chevron(cr: &Context, cx: f64, cy: f64, expanded: bool, col: Rgba) {
