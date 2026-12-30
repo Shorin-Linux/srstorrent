@@ -300,7 +300,10 @@ pub struct UiState {
     main_menu_at: Rect,
     scrollbar_until: Option<Instant>,
     scrollbar_t: f32,
-    visual_progress: HashMap<usize, f64>,
+    /// How far each ring is drawn, and how much of it can be seen.
+    rings: HashMap<usize, (f64, f32)>,
+    /// How much of a ring's room the titles leave. None where every task is done.
+    ring_room: Option<f32>,
     /// Animations take this many times as long. None at 0.
     motion: f32,
     /// What's drawn now takes no clicks, or isn't lit by the pointer.
@@ -353,7 +356,8 @@ impl UiState {
             main_menu_at: Rect::new(0.0, 0.0, 0.0, 0.0),
             scrollbar_until: None,
             scrollbar_t: 0.0,
-            visual_progress: HashMap::new(),
+            rings: HashMap::new(),
+            ring_room: None,
             motion: 1.0,
             quiet: false,
             still: false,
@@ -489,11 +493,11 @@ impl UiState {
             moving = true;
         }
 
-        // 6. Smooth progress bar interpolation
+        // 6. Rings follow the progress, and go once they're full
         let p_alpha = 1.0 - (-10.0 * (dt / motion.max(0.001)) as f64).exp();
         for t in &snap.torrents {
             let target = t.progress_ratio();
-            let cur = self.visual_progress.entry(t.id).or_insert(target);
+            let (cur, seen) = self.rings.entry(t.id).or_insert((target, if target < 1.0 { 1.0 } else { 0.0 }));
             let d = target - *cur;
             if d.abs() > 0.0005 && motion > 0.0 {
                 *cur += d * p_alpha;
@@ -501,11 +505,22 @@ impl UiState {
             } else {
                 *cur = target;
             }
+            if *cur < 1.0 {
+                *seen = 1.0;
+            } else if *seen > 0.0 {
+                *seen = (*seen - part(ANIM_OUT)).max(0.0);
+                moving = true;
+            }
         }
-        self.visual_progress
+        self.rings
             .retain(|id, _| snap.torrents.iter().any(|t| t.id == *id));
 
-        // 6. Toast fade window
+        let room = if self.rings.values().any(|(_, seen)| *seen > 0.0) { 1.0 } else { 0.0 };
+        let now_room = self.ring_room.filter(|_| !self.rings.is_empty()).unwrap_or(room);
+        self.ring_room = Some(if room > now_room { (now_room + part(ANIM_OUT)).min(room) } else { (now_room - part(ANIM_OUT)).max(room) });
+        moving |= self.ring_room != Some(room);
+
+        // 7. Toast fade window
         if let Some((_, at)) = &self.toast {
             let el = at.elapsed().as_secs_f32();
             let motion = motion.min(5.0);
@@ -1152,7 +1167,7 @@ impl UiState {
             let (color, status) = match t.phase {
                 TorrentPhase::Downloading => (theme.accent, "下载中"),
                 TorrentPhase::Initializing => (theme.dim, "连接中"),
-                TorrentPhase::Seeding => (theme.done, "做种中"),
+                TorrentPhase::Seeding => (theme.accent, "做种中"),
                 TorrentPhase::Paused => (theme.off, "已暂停"),
                 TorrentPhase::Error => (theme.danger, "错误"),
             };
@@ -1166,22 +1181,26 @@ impl UiState {
                 right -= button * 3.0 + 4.0 + 8.0;
             }
 
-            let title_y = row.y + ROW_PAD + line * 0.5;
             let ratio = t.progress_ratio();
-            let state = if t.total_bytes > 0 && ratio < 1.0 { format!("{:.1}%", ratio * 100.0) } else if t.total_bytes > 0 { "100%".to_string() } else { status.to_string() };
-            let state_w = cr.measure_text(&state, m.small, false).0;
-            cr.draw_text_vcentered(&state, right - state_w, title_y, m.small, theme.dim, false, None);
-            cr.fill_rounded_rect(x, title_y - 3.5, 7.0, 7.0, 3.5, color);
-            cr.draw_text_vcentered(&t.name, x + 16.0, title_y, m.size, theme.text, false, Some((right - state_w - 12.0 - x - 16.0).max(40.0)));
-
-            let bar_y = row.y + ROW_PAD + line + 7.0;
-            let bar_w = (right - x).max(40.0);
-            cr.fill_rounded_rect(x, bar_y, bar_w, BAR_H, BAR_H * 0.5, theme.field);
-            let shown = self.visual_progress.get(&t.id).copied().unwrap_or(ratio);
-            if shown > 0.001 {
-                let bar = if t.phase == TorrentPhase::Initializing { theme.accent } else { color };
-                cr.fill_rounded_rect(x, bar_y, (bar_w * shown).max(BAR_H), BAR_H, BAR_H * 0.5, bar);
+            let (shown, seen) = self.rings.get(&t.id).copied().unwrap_or((ratio, 1.0));
+            if seen > 0.0 {
+                cr.save();
+                cr.set_alpha(seen);
+                draw_ring(cr, x + RING * 0.5, row.y + row_h * 0.5, shown, color, theme);
+                cr.restore();
             }
+            // Titles stay in line, with a ring before them or without.
+            let left = x + (RING + 14.0) * ease_out_quad(self.ring_room.unwrap_or(1.0)) as f64;
+
+            let title_y = row.y + ROW_PAD + line * 0.5;
+            let state = match ratio {
+                _ if t.total_bytes == 0 => status.to_string(),
+                1.0 => String::new(),
+                _ => format!("{:.1}%", ratio * 100.0),
+            };
+            let state_w = if state.is_empty() { 0.0 } else { cr.measure_text(&state, m.small, false).0 + 12.0 };
+            cr.draw_text_vcentered(&state, right + 12.0 - state_w, title_y, m.small, theme.dim, false, None);
+            cr.draw_text_vcentered(&t.name, left, title_y, m.size, theme.text, false, Some((right - state_w - left).max(40.0)));
 
             let size = if t.total_bytes > 0 {
                 format!("{} / {}", format_bytes(t.progress_bytes), format_bytes(t.total_bytes))
@@ -1197,7 +1216,8 @@ impl UiState {
                 _ => format!("{status}  ·  {size}"),
             };
             let about_color = if t.phase == TorrentPhase::Error { theme.danger } else { theme.dim };
-            cr.draw_text_vcentered(&about, x, bar_y + BAR_H + 7.0 + small_line * 0.5, m.small, about_color, false, Some(bar_w));
+            let about_y = title_y + line * 0.5 + 4.0 + small_line * 0.5;
+            cr.draw_text_vcentered(&about, left, about_y, m.small, about_color, false, Some((right - left).max(40.0)));
 
             // Before its buttons, which go first where they are.
             if let Some(r) = row.within(area) {
@@ -1888,7 +1908,7 @@ const GAP: f64 = 14.0;
 const CHECK: f64 = 20.0;
 const ROW_PAD: f64 = 10.0;
 const ROW_GAP: f64 = 2.0;
-const BAR_H: f64 = 5.0;
+const RING: f64 = 26.0;
 const MENU_PAD: f64 = 6.0;
 const MENU_LINE: f64 = 9.0;
 const MENU_SHADOW: f64 = 24.0;
@@ -1907,7 +1927,7 @@ fn inspector_h(theme: &Theme) -> f64 {
 }
 fn row_h(theme: &Theme) -> f64 {
     let m = &theme.m;
-    ROW_PAD * 2.0 + m.line(m.size) + 7.0 + BAR_H + 7.0 + m.line(m.small)
+    ROW_PAD * 2.0 + m.line(m.size) + 4.0 + m.line(m.small)
 }
 fn tree_row_h(theme: &Theme) -> f64 {
     theme.m.high(30.0)
@@ -1951,6 +1971,29 @@ struct Leaving {
     picture: Layer,
     at: (f64, f64),
     t: f32,
+}
+
+/// How much of a task is there.
+fn draw_ring(cr: &Context, cx: f64, cy: f64, part: f64, color: Rgba, theme: &Theme) {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let line = 3.0;
+    let r = (RING - line) * 0.5;
+    let arc = |part: f64, color| {
+        cr.new_path();
+        cr.arc(cx, cy, r, -FRAC_PI_2, -FRAC_PI_2 + part * TAU);
+        cr.set_color(color);
+        cr.stroke();
+    };
+    cr.save();
+    cr.set_line_width(line);
+    cr.set_round_caps();
+    arc(1.0, theme.field);
+    // The round ends would close it before it's all there.
+    let part = if part < 1.0 { part.min(0.93) } else { 1.0 };
+    if part > 0.001 {
+        arc(part, color);
+    }
+    cr.restore();
 }
 
 fn draw_card(cr: &Context, r: Rect, theme: &Theme) {

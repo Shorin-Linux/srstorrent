@@ -40,8 +40,6 @@ pub struct Theme {
     pub field: Rgba,
     pub accent: Rgba,
     pub accent_fg: Rgba,
-    /// The bars of tasks that have it all, and of those getting there.
-    pub done: Rgba,
     pub danger: Rgba,
     pub m: Metrics,
     stamp: Vec<Option<SystemTime>>,
@@ -94,7 +92,6 @@ impl Theme {
             field: share(text, if airy { 0.06 } else { 0.1 }),
             accent,
             accent_fg: solid(accent_fg),
-            done: share(accent, 0.45),
             // For words, so it has to be readable on a menu.
             danger: solid(
                 get(&["error_color", "destructive_color"])
