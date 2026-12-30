@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use ksni::blocking::TrayMethods;
 
+use crate::tr;
+
 #[derive(Clone, Copy, Debug)]
 pub enum TrayEvent {
     ToggleWindow,
@@ -32,7 +34,7 @@ impl ksni::Tray for SrsTray {
     }
 
     fn title(&self) -> String {
-        "种子下载器".into()
+        tr::app_name().into()
     }
 
     fn icon_name(&self) -> String {
@@ -47,27 +49,27 @@ impl ksni::Tray for SrsTray {
         use ksni::menu::*;
         vec![
             StandardItem {
-                label: "显示 / 隐藏窗口".into(),
+                label: tr::tray_toggle().into(),
                 activate: Box::new(|this: &mut Self, _| this.emit(TrayEvent::ToggleWindow)),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "全部继续".into(),
+                label: tr::resume_all().into(),
                 activate: Box::new(|this: &mut Self, _| this.emit(TrayEvent::ResumeAll)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "全部暂停".into(),
+                label: tr::pause_all().into(),
                 activate: Box::new(|this: &mut Self, _| this.emit(TrayEvent::PauseAll)),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "退出种子下载器".into(),
+                label: tr::tray_quit().into(),
                 activate: Box::new(|this: &mut Self, _| this.emit(TrayEvent::Quit)),
                 ..Default::default()
             }

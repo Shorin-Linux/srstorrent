@@ -2954,6 +2954,7 @@ name = "srstorrent"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "futures-util",
  "ksni",
  "libc",
  "librqbit",
@@ -2965,6 +2966,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]

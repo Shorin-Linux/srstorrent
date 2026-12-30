@@ -2,9 +2,12 @@ mod config;
 mod engine;
 mod ffi;
 mod ipc;
+mod picker;
 mod theme;
+mod tr;
 mod tray;
 mod ui;
+mod uri;
 mod wayland;
 
 use std::path::PathBuf;
@@ -15,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::config::{AppConfig, CloseAction};
 use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, TorrentPhase};
 use crate::ipc::{IpcCommand, IpcServer, WakeFd};
+use crate::picker::{Outcome, Picker, Want};
 use crate::theme::Theme;
 use crate::tray::{TrayEvent, TrayHandle};
 use crate::ui::{
@@ -52,16 +56,7 @@ fn parse_args() -> Result<CliArgs, i32> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!(
-                    "srstorrent {} - 极简、极速的 Wayland 原生 BitTorrent 客户端\n\n\
-                     用法:\n  srstorrent [选项] [磁力链接或 .torrent 文件...]\n\n\
-                     选项:\n  --minimized           启动后最小化到托盘\n  \
-                     --config-dir <目录>   指定独立的配置与数据目录\n  \
-                     -q, --quit            退出正在运行的 srstorrent\n  \
-                     -h, --help            显示帮助\n  \
-                     -V, --version         显示版本",
-                    env!("CARGO_PKG_VERSION")
-                );
+                println!("{}", tr::help(env!("CARGO_PKG_VERSION")));
                 return Err(0);
             }
             "-V" | "--version" => {
@@ -72,7 +67,7 @@ fn parse_args() -> Result<CliArgs, i32> {
             "-q" | "--quit" => out.quit = true,
             "--config-dir" => {
                 let Some(dir) = args.next() else {
-                    eprintln!("--config-dir 需要指定目录路径");
+                    eprintln!("{}", tr::config_dir_missing());
                     return Err(2);
                 };
                 out.config_dir = Some(PathBuf::from(dir));
@@ -81,6 +76,11 @@ fn parse_args() -> Result<CliArgs, i32> {
         }
     }
     Ok(out)
+}
+
+fn fail(e: String) -> ! {
+    eprintln!("{e}");
+    std::process::exit(1);
 }
 
 fn main() {
@@ -106,7 +106,7 @@ fn main() {
         return;
     }
 
-    let wake = WakeFd::new().expect("创建 eventfd 失败");
+    let wake = WakeFd::new().unwrap_or_else(|e| fail(e));
     let wake_raw = wake.raw_fd();
 
     let mut cfg = AppConfig::load(&cfg_dir);
@@ -116,7 +116,7 @@ fn main() {
     let mut window: Option<WaylandWindow> = if cli.minimized {
         None
     } else {
-        match WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
+        match WaylandWindow::connect(tr::app_name(), "srstorrent", cfg.window_width, cfg.window_height) {
             Ok(mut w) => {
                 // Present frame 1 immediately before spinning up BT engine / IPC / D-Bus tray
                 // so the window maps on screen with minimal latency.
@@ -131,10 +131,7 @@ fn main() {
                 }
                 Some(w)
             }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
+            Err(e) => fail(e),
         }
     };
 
@@ -142,7 +139,7 @@ fn main() {
     let _ipc_server = match IpcServer::start(sock_path, ipc_tx, wake_raw) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("警告: {e}");
+            eprintln!("{}", tr::warning(e));
             None
         }
     };
@@ -150,7 +147,7 @@ fn main() {
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     let _tray = TrayHandle::spawn(tray_tx, wake_raw);
 
-    let engine = EngineHandle::start(&cfg, data_dir, wake_raw).expect("启动 BT 引擎失败");
+    let engine = EngineHandle::start(&cfg, data_dir, wake_raw).unwrap_or_else(|e| fail(e));
     if cli.targets.len() == 1 && !cli.minimized {
         let target = cli.targets.into_iter().next().unwrap();
         if let Some((seq, t)) = ui.open_add_modal(&cfg.download_dir, Some(target)) {
@@ -167,6 +164,7 @@ fn main() {
         }
     }
 
+    let mut picker = Picker::new(wake_raw);
     let mut running = true;
     let mut last_theme_check = Instant::now();
     let mut last_status_msg: Option<String> = None;
@@ -179,7 +177,7 @@ fn main() {
             match cmd {
                 IpcCommand::Show => {
                     if window.is_none() {
-                        if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
+                        if let Ok(w) = WaylandWindow::connect(tr::app_name(), "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
                         }
                     }
@@ -201,7 +199,7 @@ fn main() {
                         }
                     }
                     if window.is_none() {
-                        if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
+                        if let Ok(w) = WaylandWindow::connect(tr::app_name(), "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
                         }
                     }
@@ -219,7 +217,7 @@ fn main() {
                 TrayEvent::ToggleWindow => {
                     if window.is_some() {
                         window = None;
-                    } else if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
+                    } else if let Ok(w) = WaylandWindow::connect(tr::app_name(), "srstorrent", cfg.window_width, cfg.window_height) {
                         window = Some(w);
                         dirty = true;
                     }
@@ -232,6 +230,21 @@ fn main() {
 
         if !running {
             break;
+        }
+
+        // A file dialog belongs to the dialog of ours that opened it, and goes with it
+        if picker.owner().is_some_and(|id| {
+            id != ui.modal_id || !matches!(ui.modal, Some(Modal::Add { .. } | Modal::Settings { .. }))
+        }) {
+            picker.cancel();
+        }
+        if let Some((want, outcome)) = picker.poll() {
+            match outcome {
+                Outcome::Picked(path) => apply_picked(&mut ui, &engine, want, path),
+                Outcome::Cancelled => {}
+                Outcome::Failed(msg) => ui.set_toast(msg),
+            }
+            dirty = true;
         }
 
         if last_theme_check.elapsed() >= Duration::from_secs(2) {
@@ -267,15 +280,15 @@ fn main() {
             }
             if dirty && win.can_present() {
                 let title = if snap.total_down_bps > 0 {
-                    format!("种子下载器 — ↓ {}", config::format_speed(snap.total_down_bps))
+                    tr::title_downloading(config::format_speed(snap.total_down_bps))
                 } else {
-                    "种子下载器".to_string()
+                    tr::app_name().to_string()
                 };
                 win.set_title(&title);
                 if let Err(e) = win.present(Region::FULL, |cr, w, h| {
                     ui.render(cr, w, h, &theme, &cfg, &snap);
                 }) {
-                    eprintln!("渲染错误: {e}");
+                    eprintln!("{}", tr::render_error(e));
                     break;
                 }
                 dirty = false;
@@ -287,7 +300,7 @@ fn main() {
             let events = match win.poll_events(timeout_ms, wake_raw) {
                 Ok(ev) => ev,
                 Err(e) => {
-                    eprintln!("Wayland 事件循环结束: {e}");
+                    eprintln!("{}", tr::event_loop_ended(e));
                     break;
                 }
             };
@@ -384,6 +397,7 @@ fn main() {
                             handle_left_click(
                                 win,
                                 &mut ui,
+                                &mut picker,
                                 &mut cfg,
                                 &cfg_dir,
                                 &engine,
@@ -440,7 +454,7 @@ fn main() {
                                     only_files: None,
                                 });
                             }
-                            ui.set_toast("已接收拖入的种子");
+                            ui.set_toast(tr::dropped());
                         }
                         dirty = true;
                     }
@@ -476,14 +490,16 @@ fn main() {
 
     cfg.show_inspector = ui.inspector_open;
     cfg.save(&cfg_dir);
+    drop(picker);
     drop(window);
     engine.shutdown();
 }
 
 #[allow(clippy::too_many_arguments)]
 fn handle_left_click(
-    win: &WaylandWindow,
+    win: &mut WaylandWindow,
     ui: &mut UiState,
+    picker: &mut Picker,
     cfg: &mut AppConfig,
     cfg_dir: &PathBuf,
     engine: &EngineHandle,
@@ -531,11 +547,11 @@ fn handle_left_click(
         }
         HitAction::MainMenuResumeAll => {
             engine.send(EngineCommand::ResumeAll);
-            ui.set_toast("已全部继续");
+            ui.set_toast(tr::all_resumed());
         }
         HitAction::MainMenuPauseAll => {
             engine.send(EngineCommand::PauseAll);
-            ui.set_toast("已全部暂停");
+            ui.set_toast(tr::all_paused());
         }
         HitAction::QuitApp => {
             *running = false;
@@ -629,9 +645,9 @@ fn handle_left_click(
                 upload_bps: cfg.effective_upload_bps(),
             });
             ui.set_toast(if cfg.alt_speed_enabled {
-                format!("已开启限速模式 (↓ {} KB/s)", cfg.alt_download_limit_kib)
+                tr::slow_mode_on(cfg.alt_download_limit_kib)
             } else {
-                "已关闭限速模式".into()
+                tr::slow_mode_off().into()
             });
         }
         HitAction::ContextAction { torrent_id, idx } => {
@@ -648,7 +664,7 @@ fn handle_left_click(
                     1 => open_folder(&t.output_folder),
                     2 => {
                         copy_to_clipboard(&t.magnet_uri());
-                        ui.set_toast("已复制磁力链接");
+                        ui.set_toast(tr::magnet_copied());
                     }
                     3 => {
                         ui.selected_id = Some(torrent_id);
@@ -685,32 +701,8 @@ fn handle_left_click(
                 }
             }
         }
-        HitAction::ModalBrowseFile => {
-            if let Some(path) = pick_file_dialog()
-                && let Some(Modal::Add { target, .. }) = ui.modal.as_mut()
-            {
-                target.value = path;
-                target.preedit.clear();
-                if let Some((seq, t)) = ui.trigger_add_preview() {
-                    engine.send(EngineCommand::Inspect { seq, target: t });
-                }
-            }
-        }
-        HitAction::ModalBrowseDir => {
-            if let Some(dir) = pick_folder_dialog() {
-                match ui.modal.as_mut() {
-                    Some(Modal::Add { save_dir, .. }) => {
-                        save_dir.value = dir;
-                        save_dir.preedit.clear();
-                    }
-                    Some(Modal::Settings { download_dir, .. }) => {
-                        download_dir.value = dir;
-                        download_dir.preedit.clear();
-                    }
-                    _ => {}
-                }
-            }
-        }
+        HitAction::ModalBrowseFile => browse(win, ui, picker, Want::Torrent),
+        HitAction::ModalBrowseDir => browse(win, ui, picker, Want::Folder),
         HitAction::ModalTogglePreviewFile(idx) => {
             if let Some(Modal::Add { files, .. }) = ui.modal.as_mut()
                 && let Some(f) = files.iter_mut().find(|x| x.index == idx)
@@ -785,6 +777,30 @@ fn handle_left_click(
     }
 }
 
+fn browse(win: &mut WaylandWindow, ui: &mut UiState, picker: &mut Picker, want: Want) {
+    if picker.owner().is_some() {
+        ui.set_toast(tr::dialog_already_open());
+        return;
+    }
+    let parent = win.foreign_handle().map(|h| format!("wayland:{h}")).unwrap_or_default();
+    picker.open(want, parent, ui.modal_id);
+}
+
+/// Put what the user picked into the dialog that asked for it.
+fn apply_picked(ui: &mut UiState, engine: &EngineHandle, want: Want, path: String) {
+    match (ui.modal.as_mut(), want) {
+        (Some(Modal::Add { target, .. }), Want::Torrent) => {
+            target.set(path);
+            if let Some((seq, t)) = ui.trigger_add_preview() {
+                engine.send(EngineCommand::Inspect { seq, target: t });
+            }
+        }
+        (Some(Modal::Add { save_dir, .. }), Want::Folder) => save_dir.set(path),
+        (Some(Modal::Settings { download_dir, .. }), Want::Folder) => download_dir.set(path),
+        _ => {}
+    }
+}
+
 fn confirm_modal(
     ui: &mut UiState,
     cfg: &mut AppConfig,
@@ -824,7 +840,7 @@ fn confirm_modal(
                     tree_rows,
                     total_dir_count,
                 });
-                ui.set_toast("请输入磁力链接或 .torrent 文件路径");
+                ui.set_toast(tr::target_missing());
                 return;
             }
             if preview_error.is_some() {
@@ -883,7 +899,7 @@ fn confirm_modal(
                         tree_rows,
                         total_dir_count,
                     });
-                    ui.set_toast("请至少选择一个文件");
+                    ui.set_toast(tr::pick_one_file());
                     return;
                 }
                 if selected.len() == files.len() {
@@ -939,7 +955,7 @@ fn confirm_modal(
                 download_bps: cfg.effective_download_bps(),
                 upload_bps: cfg.effective_upload_bps(),
             });
-            ui.set_toast("已保存");
+            ui.set_toast(tr::saved());
         }
         Modal::Shortcuts | Modal::About => {}
     }
@@ -1084,7 +1100,7 @@ fn handle_key(
                     engine.send(EngineCommand::Inspect { seq, target });
                 }
             } else {
-                ui.set_toast("剪贴板为空");
+                ui.set_toast(tr::clipboard_empty());
             }
         } else if sym_is_ascii(sym, b'o') {
             let _ = ui.open_add_modal(&cfg.download_dir, None);
@@ -1257,50 +1273,6 @@ fn open_folder(path: &std::path::Path) {
             .stderr(Stdio::null())
             .spawn();
     }
-}
-
-fn pick_file_dialog() -> Option<String> {
-    for (cmd, args) in [
-        (
-            "zenity",
-            vec![
-                "--file-selection",
-                "--title=选择种子文件",
-                "--file-filter=BitTorrent 种子 | *.torrent",
-            ],
-        ),
-        (
-            "kdialog",
-            vec!["--getopenfilename", ".", "*.torrent|BitTorrent 种子"],
-        ),
-    ] {
-        if let Ok(out) = Command::new(cmd).args(args).stderr(Stdio::null()).output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-    }
-    None
-}
-
-fn pick_folder_dialog() -> Option<String> {
-    for (cmd, args) in [
-        ("zenity", vec!["--file-selection", "--directory", "--title=选择保存目录"]),
-        ("kdialog", vec!["--getexistingdirectory", "."]),
-    ] {
-        if let Ok(out) = Command::new(cmd).args(args).stderr(Stdio::null()).output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
-    }
-    None
 }
 
 fn expand_tilde(p: &str) -> PathBuf {

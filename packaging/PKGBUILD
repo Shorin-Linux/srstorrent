@@ -10,8 +10,9 @@ makedepends=('cargo' 'git')
 optdepends=('wl-clipboard: paste magnet links and copy links'
             'libnotify: desktop download completion notifications'
             'bowu: open download directory'
-            'zenity: file and folder picker dialogs'
-            'kdialog: file and folder picker dialogs instead of zenity')
+            'xdg-desktop-portal-impl: file and folder dialogs'
+            'zenity: file and folder dialogs when there is no desktop portal'
+            'kdialog: file and folder dialogs when there is no desktop portal')
 source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")
 sha256sums=('SKIP')
 options=('!debug' '!lto')

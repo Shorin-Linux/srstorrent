@@ -5,6 +5,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
+use crate::tr;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum IpcCommand {
     Show,
@@ -20,7 +22,7 @@ impl WakeFd {
     pub fn new() -> Result<Self, String> {
         let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if raw < 0 {
-            return Err("eventfd 创建失败".into());
+            return Err(tr::eventfd_failed().into());
         }
         Ok(Self {
             fd: unsafe { OwnedFd::from_raw_fd(raw) },
@@ -68,7 +70,7 @@ impl IpcServer {
             let _ = std::fs::create_dir_all(parent);
         }
         let listener = UnixListener::bind(&sock_path)
-            .map_err(|e| format!("无法绑定单实例 socket {}: {e}", sock_path.display()))?;
+            .map_err(|e| tr::socket_failed(sock_path.display(), e))?;
         std::thread::Builder::new()
             .name("ipc-server".into())
             .spawn(move || {
@@ -85,7 +87,7 @@ impl IpcServer {
                     }
                 }
             })
-            .map_err(|e| format!("启动 IPC 线程失败: {e}"))?;
+            .map_err(tr::ipc_thread_failed)?;
         Ok(Self { sock_path })
     }
 }

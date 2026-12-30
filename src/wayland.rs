@@ -25,9 +25,11 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_exporter_v2};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::ffi::{Context, Surface, Xkb};
+use crate::{tr, uri};
 
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
@@ -120,11 +122,11 @@ struct ShmSlot {
 
 impl ShmSlot {
     fn layout(width: u32, height: u32) -> Result<(u32, usize), String> {
-        let stride = width.checked_mul(4).ok_or("SHM 行宽溢出")?;
+        let stride = width.checked_mul(4).ok_or(tr::shm_stride_overflow())?;
         let size = stride
             .checked_mul(height)
             .filter(|&n| n <= i32::MAX as u32)
-            .ok_or("SHM 缓冲区过大")? as usize;
+            .ok_or(tr::shm_too_large())? as usize;
         Ok((stride, size))
     }
 
@@ -138,11 +140,11 @@ impl ShmSlot {
         let fd = unsafe {
             let raw = libc::memfd_create(c"srstorrent-shm".as_ptr(), libc::MFD_CLOEXEC);
             if raw < 0 {
-                return Err("memfd_create 失败".into());
+                return Err(tr::call_failed("memfd_create"));
             }
             if libc::ftruncate(raw, size as libc::off_t) != 0 {
                 libc::close(raw);
-                return Err("ftruncate 失败".into());
+                return Err(tr::call_failed("ftruncate"));
             }
             OwnedFd::from_raw_fd(raw)
         };
@@ -157,7 +159,7 @@ impl ShmSlot {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err("mmap 共享内存失败".into());
+            return Err(tr::shm_map_failed().into());
         }
         let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
         let busy = Arc::new(AtomicBool::new(false));
@@ -189,12 +191,12 @@ impl ShmSlot {
         if size > self.size {
             let ptr = unsafe {
                 if libc::ftruncate(self.fd.as_raw_fd(), size as libc::off_t) != 0 {
-                    return Err("ftruncate 失败".into());
+                    return Err(tr::call_failed("ftruncate"));
                 }
                 libc::mremap(self.ptr.cast(), self.size, size, libc::MREMAP_MAYMOVE)
             };
             if ptr == libc::MAP_FAILED {
-                return Err("mremap 共享内存失败".into());
+                return Err(tr::shm_remap_failed().into());
             }
             self.ptr = ptr.cast();
             self.size = size;
@@ -296,6 +298,8 @@ pub struct WlState {
     fractional_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     data_device_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
+    exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
+    foreign_handle: Option<String>,
     viewport: Option<wp_viewport::WpViewport>,
     seats: Vec<SeatEntry>,
 
@@ -333,6 +337,8 @@ impl WlState {
             fractional_mgr: None,
             viewporter: None,
             data_device_mgr: None,
+            exporter: None,
+            foreign_handle: None,
             viewport: None,
             seats: Vec::new(),
             surface: None,
@@ -377,7 +383,7 @@ pub struct WaylandWindow {
 impl WaylandWindow {
     pub fn connect(title: &str, app_id: &str, init_w: u32, init_h: u32) -> Result<Self, String> {
         let conn = Connection::connect_to_env()
-            .map_err(|e| format!("无法连接到 Wayland 合成器: {e}"))?;
+            .map_err(tr::wayland_connect_failed)?;
         let display = conn.display();
         let mut queue = conn.new_event_queue::<WlState>();
         let qh = queue.handle();
@@ -386,16 +392,16 @@ impl WaylandWindow {
         let _registry = display.get_registry(&qh, ());
         queue
             .roundtrip(&mut state)
-            .map_err(|e| format!("Wayland 初始化失败: {e}"))?;
+            .map_err(tr::wayland_init_failed)?;
 
         let compositor = state
             .compositor
             .clone()
-            .ok_or("合成器缺少 wl_compositor")?;
+            .ok_or_else(|| tr::compositor_lacks("wl_compositor"))?;
         if state.shm.is_none() {
-            return Err("合成器缺少 wl_shm".into());
+            return Err(tr::compositor_lacks("wl_shm"));
         }
-        let wm_base = state.wm_base.clone().ok_or("合成器缺少 xdg_wm_base")?;
+        let wm_base = state.wm_base.clone().ok_or_else(|| tr::compositor_lacks("xdg_wm_base"))?;
 
         let surface = compositor.create_surface(&qh, ());
         if let (Some(mgr), Some(vp)) = (&state.fractional_mgr, &state.viewporter) {
@@ -443,7 +449,7 @@ impl WaylandWindow {
         while !state.configured {
             queue
                 .blocking_dispatch(&mut state)
-                .map_err(|e| format!("Wayland 配置窗口失败: {e}"))?;
+                .map_err(tr::wayland_configure_failed)?;
         }
 
         Ok(Self {
@@ -482,7 +488,7 @@ impl WaylandWindow {
             if px <= i32::MAX as f64 {
                 Ok(px as u32)
             } else {
-                Err("Wayland 窗口尺寸溢出")
+                Err(tr::window_size_overflow())
             }
         };
         Ok((physical(self.width())?, physical(self.height())?))
@@ -510,6 +516,16 @@ impl WaylandWindow {
             }
         }
         None
+    }
+
+    /// A name for this window that other programs can make their dialogs a child of.
+    pub fn foreign_handle(&mut self) -> Option<String> {
+        if self.state.foreign_handle.is_none() {
+            // Exported on first use, and for as long as the window lives
+            self.state.exporter.as_ref()?.export_toplevel(self.state.surface.as_ref()?, &self.qh, ());
+            self.queue.roundtrip(&mut self.state).ok()?;
+        }
+        self.state.foreign_handle.clone()
     }
 
     pub fn set_cursor(&mut self, shape: CursorShape) {
@@ -574,8 +590,8 @@ impl WaylandWindow {
         let scale = self.state.scale;
         let (phys_w, phys_h) = self.buffer_size()?;
 
-        let shm = self.state.shm.as_ref().ok_or("缺少 wl_shm")?;
-        let idx = self.available_slot().ok_or("没有可用的 SHM 缓冲区")?;
+        let shm = self.state.shm.as_ref().ok_or_else(|| tr::missing("wl_shm"))?;
+        let idx = self.available_slot().ok_or(tr::no_free_buffer())?;
 
         match &mut self.slots[idx] {
             Some(s) if (s.width, s.height) == (phys_w, phys_h) => {}
@@ -594,7 +610,7 @@ impl WaylandWindow {
             .to_buffer(scale, phys_w, phys_h);
         {
             let surf = unsafe { Surface::for_data(slot.ptr, phys_w, phys_h, slot.stride) }
-                .ok_or("无法为 SHM 缓冲区创建 Cairo Surface")?;
+                .ok_or(tr::surface_failed())?;
             let cr = surf.context();
             cr.clip_rect(cx as f64, cy as f64, cw as f64, ch as f64);
             cr.scale(scale, scale);
@@ -625,7 +641,7 @@ impl WaylandWindow {
         let logical_w = self.state.width.max(1);
         let logical_h = self.state.height.max(1);
         let scale = self.state.scale;
-        let surface = self.state.surface.as_ref().ok_or("缺少 wl_surface")?;
+        let surface = self.state.surface.as_ref().ok_or_else(|| tr::missing("wl_surface"))?;
         if let Some(vp) = &self.state.viewport {
             vp.set_destination(logical_w as i32, logical_h as i32);
         } else if surface.version() >= 3 {
@@ -667,14 +683,14 @@ impl WaylandWindow {
         let dispatched = self
             .queue
             .dispatch_pending(&mut self.state)
-            .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
+            .map_err(tr::wayland_dispatch_failed)?;
         let mut interest = libc::POLLIN;
         match self.conn.flush() {
             Ok(()) => {}
             Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
                 interest |= libc::POLLOUT
             }
-            Err(e) => return Err(format!("Wayland 写入失败: {e}")),
+            Err(e) => return Err(tr::wayland_write_failed(e)),
         }
 
         if dispatched == 0 && self.state.events.is_empty() && timeout_ms != 0 {
@@ -696,21 +712,21 @@ impl WaylandWindow {
                 if ret < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() != ErrorKind::Interrupted {
-                        return Err(format!("Wayland poll 失败: {err}"));
+                        return Err(tr::wayland_poll_failed(err));
                     }
                 } else if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return Err("Wayland 连接已断开".into());
+                    return Err(tr::wayland_disconnected().into());
                 } else if pfd.revents & libc::POLLIN != 0 {
                     match guard.read() {
                         Ok(_) => {}
                         Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
-                        Err(e) => return Err(format!("Wayland 读取失败: {e}")),
+                        Err(e) => return Err(tr::wayland_read_failed(e)),
                     }
                 }
             }
             self.queue
                 .dispatch_pending(&mut self.state)
-                .map_err(|e| format!("Wayland 事件分发错误: {e}"))?;
+                .map_err(tr::wayland_dispatch_failed)?;
         }
 
         let now = Instant::now();
@@ -793,8 +809,38 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "wl_data_device_manager" => {
                     state.data_device_mgr = Some(registry.bind(name, version.min(3), qh, ()));
                 }
+                "zxdg_exporter_v2" => {
+                    state.exporter = Some(registry.bind(name, 1, qh, ()));
+                }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<zxdg_exporter_v2::ZxdgExporterV2, ()> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &zxdg_exporter_v2::ZxdgExporterV2,
+        _: zxdg_exporter_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zxdg_exported_v2::ZxdgExportedV2, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_exported_v2::ZxdgExportedV2,
+        event: zxdg_exported_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event {
+            state.foreign_handle = Some(handle);
         }
     }
 }
@@ -1371,53 +1417,11 @@ fn read_dnd_offer(offer: &wl_data_offer::WlDataOffer, mime: &str, conn: &Connect
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("file://") {
-            out.push(percent_decode(rest));
+        if line.starts_with("file://") {
+            out.extend(uri::file_path(line));
         } else if line.starts_with("magnet:?") || line.ends_with(".torrent") {
             out.push(line.to_string());
         }
     }
     Some(out)
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((h << 4) | l);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn percent_decodes_utf8_paths() {
-        assert_eq!(
-            percent_decode("/home/shorin/%E4%B8%8B%E8%BD%BD/test%20file.torrent"),
-            "/home/shorin/下载/test file.torrent"
-        );
-    }
 }

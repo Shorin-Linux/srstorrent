@@ -7,6 +7,7 @@ use crate::config::{AppConfig, CloseAction, format_bytes, format_eta, format_spe
 use crate::engine::{EngineSnapshot, PreviewFile, TorrentPhase, TorrentPreview, TorrentView};
 use crate::ffi::Context;
 use crate::theme::{Rgba, Theme};
+use crate::tr;
 use crate::wayland::CursorShape;
 
 pub const HEADER_H: f64 = 50.0;
@@ -63,10 +64,10 @@ pub enum FilterTab {
 impl FilterTab {
     pub fn label(self) -> &'static str {
         match self {
-            FilterTab::All => "全部",
-            FilterTab::Downloading => "下载中",
-            FilterTab::Seeding => "做种",
-            FilterTab::Paused => "已暂停",
+            FilterTab::All => tr::filter_all(),
+            FilterTab::Downloading => tr::filter_downloading(),
+            FilterTab::Seeding => tr::filter_seeding(),
+            FilterTab::Paused => tr::filter_paused(),
         }
     }
 
@@ -111,6 +112,10 @@ impl TextField {
         } else {
             format!("{}{}", self.value, self.preedit)
         }
+    }
+
+    pub fn set(&mut self, value: String) {
+        *self = Self::new(value);
     }
 
     pub fn select_all(&mut self) {
@@ -264,6 +269,8 @@ pub struct UiState {
     inspector_tree_rows: Arc<Vec<FileTreeRow>>,
     pub scroll_drag: Option<ScrollTarget>,
     pub modal: Option<Modal>,
+    /// Changes with every add or settings dialog, to tell one from the next.
+    pub modal_id: u64,
     pub context_menu: Option<ContextMenu>,
     pub main_menu_open: bool,
     pub mouse_x: f64,
@@ -308,6 +315,7 @@ impl UiState {
             inspector_tree_rows: Arc::new(Vec::new()),
             scroll_drag: None,
             modal: None,
+            modal_id: 0,
             context_menu: None,
             main_menu_open: false,
             mouse_x: -1.0,
@@ -566,6 +574,7 @@ impl UiState {
         } else {
             (0, false, None)
         };
+        self.modal_id += 1;
         self.modal = Some(Modal::Add {
             target: TextField::new(trimmed.unwrap_or_default()),
             save_dir: TextField::new(default_dir.to_string_lossy().into_owned()),
@@ -792,6 +801,7 @@ impl UiState {
         self.search_focused = false;
         self.context_menu = None;
         self.main_menu_open = false;
+        self.modal_id += 1;
         self.modal = Some(Modal::Settings {
             download_dir: TextField::new(cfg.download_dir.to_string_lossy().into_owned()),
             down_limit: TextField::new(cfg.download_limit_kib.to_string()),
@@ -927,7 +937,7 @@ impl UiState {
         let btn_y = 9.0;
         let btn_h = 32.0;
 
-        // Quiet neutral "+ 添加" button
+        // Quiet neutral "+ Add" button
         let add_rect = Rect::new(14.0, btn_y, 76.0, btn_h);
         let add_hover = add_rect.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
         cr.fill_rounded_rect(
@@ -948,7 +958,7 @@ impl UiState {
             theme.border_subtle,
         );
         cr.draw_text_centered(
-            "+ 添加",
+            tr::add_button(),
             add_rect.x + add_rect.w * 0.5,
             add_rect.y + add_rect.h * 0.5,
             &theme.font_family,
@@ -1015,7 +1025,7 @@ impl UiState {
             if search_disp.is_empty() {
                 if !self.search_focused {
                     cr.draw_text_vcentered(
-                        "搜索  /",
+                        tr::search_hint(),
                         search_rect.x + 10.0,
                         search_rect.y + search_rect.h * 0.5,
                         &theme.font_family,
@@ -1081,10 +1091,16 @@ impl UiState {
         if active_categories.len() >= 2 {
             let mut px = add_rect.x + add_rect.w + 14.0;
             let max_px = right_edge - 12.0;
-            for tab in std::iter::once(FilterTab::All).chain(active_categories) {
+            let tabs: Vec<_> = std::iter::once(FilterTab::All)
+                .chain(active_categories)
+                .map(|tab| (tab, cr.measure_text(tab.label(), &theme.font_family, 13.5, self.filter == tab).0))
+                .collect();
+            // Move closer together when the window is too narrow for all of them
+            let full_w: f64 = tabs.iter().map(|(_, tw)| tw + 24.0).sum();
+            let pad = if px + full_w - 4.0 > max_px { 10.0 } else { 20.0 };
+            for (tab, tw) in tabs {
                 let label = tab.label();
-                let (tw, _) = cr.measure_text(label, &theme.font_family, 13.5, self.filter == tab);
-                let pill_w = tw + 20.0;
+                let pill_w = tw + pad;
                 if px + pill_w > max_px {
                     break;
                 }
@@ -1141,14 +1157,14 @@ impl UiState {
             draw_down_arrow(cr, cx, cy - 30.0, 12.0, theme.text_dim);
 
             let title = if snap.torrents.is_empty() {
-                "暂无下载任务"
+                tr::empty_title()
             } else {
-                "没有匹配当前筛选条件的任务"
+                tr::no_match_title()
             };
             let sub = if snap.torrents.is_empty() {
-                "拖入 .torrent 文件、按 Ctrl+V 粘贴磁力链接，或点击左上角「+ 添加」"
+                tr::empty_hint()
             } else {
-                "切换上方筛选标签或清空搜索框查看全部任务"
+                tr::no_match_hint()
             };
             cr.draw_text_centered(title, cx, cy + 18.0, &theme.font_family, 16.0, theme.text, true);
             cr.draw_text_centered(sub, cx, cy + 44.0, &theme.font_family, 13.5, theme.text_muted, false);
@@ -1183,11 +1199,11 @@ impl UiState {
             );
 
             let (status_color, status_label) = match t.phase {
-                TorrentPhase::Downloading => (theme.accent, "下载中"),
-                TorrentPhase::Initializing => (theme.warning, "连接中"),
-                TorrentPhase::Seeding => (theme.success, "做种中"),
-                TorrentPhase::Paused => (theme.text_muted, "已暂停"),
-                TorrentPhase::Error => (theme.danger, "错误"),
+                TorrentPhase::Downloading => (theme.accent, tr::phase_downloading()),
+                TorrentPhase::Initializing => (theme.warning, tr::phase_connecting()),
+                TorrentPhase::Seeding => (theme.success, tr::phase_seeding()),
+                TorrentPhase::Paused => (theme.text_muted, tr::phase_paused()),
+                TorrentPhase::Error => (theme.danger, tr::phase_error()),
             };
 
             let pad_x = 18.0;
@@ -1241,20 +1257,18 @@ impl UiState {
                         format_bytes(t.total_bytes)
                     )
                 } else {
-                    "获取元数据…".to_string()
+                    tr::getting_metadata().to_string()
                 };
                 match t.phase {
-                    TorrentPhase::Downloading => format!(
-                        "{size_str} ({pct:.1}%)  ·  ↓ {}  ·  剩余 {}  ·  {} 节点",
+                    TorrentPhase::Downloading => tr::row_downloading(
+                        size_str,
+                        pct,
                         format_speed(t.down_bps),
                         format_eta(t.eta_secs),
-                        t.live_peers
+                        t.live_peers,
+                        tr::s(t.live_peers),
                     ),
-                    TorrentPhase::Seeding => format!(
-                        "{size_str}  ·  ↑ {}  ·  分享率 {:.2}",
-                        format_speed(t.up_bps),
-                        t.share_ratio(),
-                    ),
+                    TorrentPhase::Seeding => tr::row_seeding(size_str, format_speed(t.up_bps), t.share_ratio()),
                     _ => format!("{status_label}  ·  {size_str}"),
                 }
             };
@@ -1364,9 +1378,9 @@ impl UiState {
         // Inspector tab bar
         let tab_h = 34.0;
         let tabs = [
-            (InspectorTab::Overview, "概览".to_string()),
-            (InspectorTab::Files, format!("文件 ({})", t.files.len())),
-            (InspectorTab::Trackers, format!("Tracker ({})", t.trackers.len())),
+            (InspectorTab::Overview, tr::tab_overview().to_string()),
+            (InspectorTab::Files, tr::tab_files(t.files.len())),
+            (InspectorTab::Trackers, tr::tab_trackers(t.trackers.len())),
         ];
         let mut tx = 16.0;
         for (tab, label) in tabs {
@@ -1395,12 +1409,14 @@ impl UiState {
         self.push_hit(close_r, HitAction::ToggleInspector, CursorShape::Pointer);
 
         if self.inspector_tab == InspectorTab::Files && t.files.len() > 1 && t.files.iter().any(|f| !f.selected) {
-            let sel_all_r = Rect::new(close_r.x - 58.0, y + 6.0, 48.0, 22.0);
+            let (tw, _) = cr.measure_text(tr::select_all(), &theme.font_family, 12.0, false);
+            let bw = (tw + 16.0).max(48.0);
+            let sel_all_r = Rect::new(close_r.x - bw - 10.0, y + 6.0, bw, 22.0);
             if sel_all_r.contains(self.mouse_x, self.mouse_y) && self.modal.is_none() {
                 cr.fill_rounded_rect(sel_all_r.x, sel_all_r.y, sel_all_r.w, sel_all_r.h, 5.0, theme.hover);
             }
             cr.draw_text_centered(
-                "全选",
+                tr::select_all(),
                 sel_all_r.x + sel_all_r.w * 0.5,
                 sel_all_r.y + sel_all_r.h * 0.5,
                 &theme.font_family,
@@ -1423,20 +1439,19 @@ impl UiState {
             InspectorTab::Overview => {
                 let left_w = (w * 0.62).max(260.0);
                 let rows = [
-                    ("保存位置", t.output_folder.to_string_lossy().into_owned()),
-                    ("特征码", t.info_hash.clone()),
+                    (tr::location(), t.output_folder.to_string_lossy().into_owned()),
+                    (tr::info_hash(), t.info_hash.clone()),
                     (
-                        "传输统计",
-                        format!(
-                            "已下载 {}  ·  已上传 {}  ·  分享率 {:.2}",
+                        tr::transfer(),
+                        tr::transfer_value(
                             format_bytes(t.progress_bytes),
                             format_bytes(t.uploaded_bytes),
-                            t.share_ratio()
+                            t.share_ratio(),
                         ),
                     ),
                     (
-                        "节点",
-                        format!("活跃 {} / 已发现 {}", t.live_peers, t.seen_peers),
+                        tr::peers(),
+                        tr::peers_value(t.live_peers, t.seen_peers),
                     ),
                 ];
                 for (i, (k, v)) in rows.iter().enumerate() {
@@ -1461,7 +1476,7 @@ impl UiState {
                 let gy = body_y + 6.0;
                 cr.fill_rounded_rect(gx, gy, gw, gh, 8.0, theme.card);
                 cr.stroke_rounded_rect(gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 8.0, 1.0, theme.border_subtle);
-                cr.draw_text("下载速度", gx + 10.0, gy + 8.0, &theme.font_family, 11.5, theme.text_muted, false, None);
+                cr.draw_text(tr::download_speed(), gx + 10.0, gy + 8.0, &theme.font_family, 11.5, theme.text_muted, false, None);
                 if t.speed_history.len() >= 2 {
                     let max_v = t.speed_history.iter().copied().max().unwrap_or(1).max(1024) as f64;
                     let n = t.speed_history.len();
@@ -1486,7 +1501,7 @@ impl UiState {
             }
             InspectorTab::Files => {
                 if t.files.is_empty() {
-                    cr.draw_text("等待元数据解析文件列表…", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
+                    cr.draw_text(tr::waiting_for_files(), 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
                 } else {
                     let sig = fast_files_sig(&t.files);
                     if self.inspector_tree_dirty
@@ -1557,7 +1572,7 @@ impl UiState {
                                 } else {
                                     (*progress_bytes as f64 / *total_bytes as f64 * 100.0).clamp(0.0, 100.0)
                                 };
-                                let right_text = format!("{}/{} 项 · {} ({:.0}%)", selected_files, total_files, format_bytes(*total_bytes), pct);
+                                let right_text = tr::dir_progress(selected_files, total_files, tr::s(*total_files), format_bytes(*total_bytes), pct);
                                 let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
                                 let text_x = cb.x + 40.0;
                                 cr.draw_text_vcentered(
@@ -1676,7 +1691,7 @@ impl UiState {
             }
             InspectorTab::Trackers => {
                 if t.trackers.is_empty() {
-                    cr.draw_text("无 Tracker（仅使用 DHT / PEX）", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
+                    cr.draw_text(tr::no_trackers(), 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
                 } else {
                     let row_h = 24.0;
                     for (i, tr) in t.trackers.iter().enumerate() {
@@ -1723,7 +1738,7 @@ impl UiState {
             );
             cr.restore();
         } else if !snap.torrents.is_empty() {
-            let left_text = format!("{} 个任务", snap.torrents.len());
+            let left_text = tr::task_count(snap.torrents.len(), tr::s(snap.torrents.len()));
             cr.draw_text_vcentered(
                 &left_text,
                 18.0,
@@ -1756,7 +1771,7 @@ impl UiState {
             );
 
             if cfg.alt_speed_enabled {
-                let badge_label = "已限速";
+                let badge_label = tr::slow_mode_badge();
                 let (tw, _) = cr.measure_text(badge_label, &theme.font_family, 12.0, true);
                 let tr = Rect::new(w - sw - tw - 46.0, y + 5.0, tw + 16.0, 22.0);
                 let hov = tr.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
@@ -1791,23 +1806,23 @@ impl UiState {
             Divider,
         }
         let mut entries: Vec<Entry> = Vec::with_capacity(10);
-        entries.push(Entry::Item("添加任务", "Ctrl+O", HitAction::OpenAdd, false));
+        entries.push(Entry::Item(tr::add_task(), "Ctrl+O", HitAction::OpenAdd, false));
         if !snap.torrents.is_empty() {
-            entries.push(Entry::Item("全部继续", "", HitAction::MainMenuResumeAll, false));
-            entries.push(Entry::Item("全部暂停", "", HitAction::MainMenuPauseAll, false));
+            entries.push(Entry::Item(tr::resume_all(), "", HitAction::MainMenuResumeAll, false));
+            entries.push(Entry::Item(tr::pause_all(), "", HitAction::MainMenuPauseAll, false));
         }
         entries.push(Entry::Item(
-            "限速模式",
+            tr::slow_mode(),
             if cfg.alt_speed_enabled { "✓" } else { "" },
             HitAction::ToggleAltSpeed,
             false,
         ));
         entries.push(Entry::Divider);
-        entries.push(Entry::Item("设置", "Ctrl+,", HitAction::OpenSettings, false));
-        entries.push(Entry::Item("快捷键", "F1", HitAction::OpenShortcuts, false));
-        entries.push(Entry::Item("关于 种子下载器", "", HitAction::OpenAbout, false));
+        entries.push(Entry::Item(tr::settings(), "Ctrl+,", HitAction::OpenSettings, false));
+        entries.push(Entry::Item(tr::shortcuts(), "F1", HitAction::OpenShortcuts, false));
+        entries.push(Entry::Item(tr::about(), "", HitAction::OpenAbout, false));
         entries.push(Entry::Divider);
-        entries.push(Entry::Item("退出", "Ctrl+Q", HitAction::QuitApp, true));
+        entries.push(Entry::Item(tr::quit(), "Ctrl+Q", HitAction::QuitApp, true));
 
         let mw = 196.0;
         let item_h = 32.0;
@@ -1901,11 +1916,11 @@ impl UiState {
             return;
         };
         let items = [
-            (if t.phase == TorrentPhase::Paused { "▸  继续任务" } else { "‖  暂停任务" }, false),
-            ("↗  打开所在目录", false),
-            ("⧉  复制磁力链接", false),
-            ("☑  选择下载文件", false),
-            ("✕  移除任务…", true),
+            (if t.phase == TorrentPhase::Paused { tr::menu_resume() } else { tr::menu_pause() }, false),
+            (tr::menu_open_folder(), false),
+            (tr::menu_copy_magnet(), false),
+            (tr::menu_choose_files(), false),
+            (tr::menu_remove(), true),
         ];
         let mw = 176.0;
         let item_h = 32.0;
@@ -2000,20 +2015,20 @@ impl UiState {
                 let mh = 246.0 + if preview_block_h > 0.0 { preview_block_h + 14.0 } else { 0.0 };
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "添加任务", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::add_task(), theme);
 
                 // Field 0: Magnet / torrent file
-                cr.draw_text("磁力链接或种子文件", mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::target_label(), mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp0 = Rect::new(mx + 20.0, my + 76.0, mw - 164.0, 34.0);
-                self.draw_input_box(cr, inp0, target, "粘贴磁力链接或选择 .torrent 文件", *focus == 0, theme);
+                self.draw_input_box(cr, inp0, target, tr::target_hint(), *focus == 0, theme);
                 self.push_hit(inp0, HitAction::ModalFocus(0), CursorShape::Text);
 
                 let paste_r = Rect::new(inp0.x + inp0.w + 8.0, inp0.y, 56.0, 34.0);
-                self.draw_button(cr, paste_r, "粘贴", false, false, theme);
+                self.draw_button(cr, paste_r, tr::paste(), false, false, theme);
                 self.push_hit(paste_r, HitAction::ModalPasteTarget, CursorShape::Pointer);
 
                 let pick_r = Rect::new(paste_r.x + paste_r.w + 6.0, inp0.y, 54.0, 34.0);
-                self.draw_button(cr, pick_r, "文件", false, false, theme);
+                self.draw_button(cr, pick_r, tr::file(), false, false, theme);
                 self.push_hit(pick_r, HitAction::ModalBrowseFile, CursorShape::Pointer);
 
                 let mut cur_y = my + 124.0;
@@ -2025,10 +2040,25 @@ impl UiState {
                     let sel_count = files.iter().filter(|f| f.selected).count();
                     let sel_bytes: u64 = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
                     let summary = if let Some(name) = preview_name {
-                        format!("{}  ·  已选 {}/{} ({})", name, sel_count, files.len(), format_bytes(sel_bytes))
+                        tr::selected_of(name, sel_count, files.len(), format_bytes(sel_bytes))
                     } else {
-                        format!("已选 {}/{} 个文件 · {}", sel_count, files.len(), format_bytes(sel_bytes))
+                        tr::selected_files(sel_count, files.len(), tr::s(files.len()), format_bytes(sel_bytes))
                     };
+                    let all_selected = sel_count == files.len();
+                    let toggle_lbl = if all_selected { tr::select_none() } else { tr::select_all() };
+                    let label_w = |label: &str| cr.measure_text(label, &theme.font_family, 11.5, false).0 + 14.0;
+                    let toggle_w = label_w(toggle_lbl).max(if all_selected { 50.0 } else { 38.0 });
+                    let toggle_r = Rect::new(box_r.x + box_r.w - toggle_w - 8.0, box_r.y + 5.0, toggle_w, 22.0);
+                    let mut hdr_btns: Vec<(Rect, &str, HitAction)> = vec![
+                        (toggle_r, toggle_lbl, HitAction::ModalPreviewToggleSelectAll),
+                    ];
+                    if has_dirs {
+                        let col_lbl = if collapsed_dirs.len() >= *total_dir_count { tr::expand() } else { tr::collapse() };
+                        let col_w = label_w(col_lbl).max(40.0);
+                        let col_r = Rect::new(toggle_r.x - col_w - 4.0, box_r.y + 5.0, col_w, 22.0);
+                        hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
+                    }
+                    let summary_end = hdr_btns.last().map_or(toggle_r.x, |b| b.0.x) - 4.0;
                     cr.draw_text_vcentered(
                         &summary,
                         box_r.x + 10.0,
@@ -2037,21 +2067,8 @@ impl UiState {
                         12.0,
                         theme.text_dim,
                         false,
-                        Some(box_r.w - if has_dirs { 116.0 } else { 70.0 }),
+                        Some(summary_end - box_r.x - 10.0),
                     );
-
-                    let all_selected = sel_count == files.len();
-                    let toggle_lbl = if all_selected { "全不选" } else { "全选" };
-                    let toggle_w = if all_selected { 50.0 } else { 38.0 };
-                    let toggle_r = Rect::new(box_r.x + box_r.w - toggle_w - 8.0, box_r.y + 5.0, toggle_w, 22.0);
-                    let mut hdr_btns: Vec<(Rect, &str, HitAction)> = vec![
-                        (toggle_r, toggle_lbl, HitAction::ModalPreviewToggleSelectAll),
-                    ];
-                    if has_dirs {
-                        let col_r = Rect::new(toggle_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
-                        let col_lbl = if collapsed_dirs.len() >= *total_dir_count { "展开" } else { "折叠" };
-                        hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
-                    }
                     for (r, lbl, act) in hdr_btns {
                         if interactive && r.contains(self.mouse_x, self.mouse_y) {
                             cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0, theme.hover);
@@ -2110,9 +2127,9 @@ impl UiState {
                                 };
                                 draw_folder_icon(cr, cb.x + 27.0, ry + file_row_h * 0.5, 6.2, folder_col);
                                 let sz = if *selected_files == *total_files {
-                                    format!("{} 项 · {}", total_files, format_bytes(*total_bytes))
+                                    tr::dir_items(total_files, tr::s(*total_files), format_bytes(*total_bytes))
                                 } else {
-                                    format!("{}/{} 项 · {}", selected_files, total_files, format_bytes(*total_bytes))
+                                    tr::dir_items_of(selected_files, total_files, tr::s(*total_files), format_bytes(*total_bytes))
                                 };
                                 let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
                                 let text_x = cb.x + 40.0;
@@ -2213,7 +2230,7 @@ impl UiState {
                     let box_r = Rect::new(mx + 20.0, cur_y, mw - 40.0, preview_block_h);
                     cr.fill_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, 8.0, theme.input_bg);
                     cr.draw_text_vcentered(
-                        "正在解析种子内容，也可直接开始下载…",
+                        tr::reading_torrent(),
                         box_r.x + 12.0,
                         box_r.y + box_r.h * 0.5,
                         &theme.font_family,
@@ -2240,29 +2257,29 @@ impl UiState {
                 }
 
                 // Field 1: Save directory
-                cr.draw_text("保存目录", mx + 20.0, cur_y, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::save_to(), mx + 20.0, cur_y, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp1 = Rect::new(mx + 20.0, cur_y + 22.0, mw - 104.0, 34.0);
                 self.draw_input_box(cr, inp1, save_dir, "~/Downloads", *focus == 1, theme);
                 self.push_hit(inp1, HitAction::ModalFocus(1), CursorShape::Text);
 
                 let dir_r = Rect::new(inp1.x + inp1.w + 8.0, inp1.y, 56.0, 34.0);
-                self.draw_button(cr, dir_r, "浏览", false, false, theme);
+                self.draw_button(cr, dir_r, tr::browse(), false, false, theme);
                 self.push_hit(dir_r, HitAction::ModalBrowseDir, CursorShape::Pointer);
 
                 // Bottom buttons
                 let has_error = preview_error.is_some();
                 let ok_label = if *preview_loading {
-                    "直接下载"
+                    tr::download_now()
                 } else if has_error {
-                    "解析失败"
+                    tr::cannot_read()
                 } else if files.is_empty() {
-                    "解析文件"
+                    tr::show_files()
                 } else {
-                    "开始下载"
+                    tr::start_download()
                 };
                 let ok_r = Rect::new(mx + mw - 108.0, my + mh - 48.0, 88.0, 34.0);
                 let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
+                self.draw_button(cr, cancel_r, tr::cancel(), false, false, theme);
                 self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
                 if has_error {
                     cr.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 7.0, theme.card);
@@ -2282,7 +2299,7 @@ impl UiState {
                 let mh = 196.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "移除任务", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::remove_task(), theme);
 
                 cr.draw_text(
                     name,
@@ -2295,16 +2312,16 @@ impl UiState {
                     Some(mw - 40.0),
                 );
                 let cb_r = Rect::new(mx + 20.0, my + 94.0, mw - 40.0, 26.0);
-                self.draw_checkbox(cr, cb_r.x, cb_r.y + 5.0, *delete_files, "同时删除本地文件", theme);
+                self.draw_checkbox(cr, cb_r.x, cb_r.y + 5.0, *delete_files, tr::delete_files_too(), theme);
                 self.push_hit(cb_r, HitAction::ModalToggleBool, CursorShape::Pointer);
 
                 let ok_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
                 let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
+                self.draw_button(cr, cancel_r, tr::cancel(), false, false, theme);
                 self.draw_button(
                     cr,
                     ok_r,
-                    if *delete_files { "删除" } else { "移除" },
+                    if *delete_files { tr::delete() } else { tr::remove() },
                     !*delete_files,
                     *delete_files,
                     theme,
@@ -2317,10 +2334,10 @@ impl UiState {
                 let mh = 196.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "有任务正在运行", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::still_running(), theme);
 
                 cr.draw_text(
-                    "可最小化到托盘继续下载，或直接退出。",
+                    tr::still_running_hint(),
                     mx + 20.0,
                     my + 58.0,
                     &theme.font_family,
@@ -2330,15 +2347,17 @@ impl UiState {
                     Some(mw - 40.0),
                 );
                 let cb_r = Rect::new(mx + 20.0, my + 96.0, 180.0, 24.0);
-                self.draw_checkbox(cr, cb_r.x, cb_r.y + 4.0, *remember, "记住选择", theme);
+                self.draw_checkbox(cr, cb_r.x, cb_r.y + 4.0, *remember, tr::remember_choice(), theme);
                 self.push_hit(cb_r, HitAction::ModalToggleBool, CursorShape::Pointer);
 
-                let tray_r = Rect::new(mx + mw - 132.0, my + mh - 48.0, 112.0, 34.0);
+                let (tw, _) = cr.measure_text(tr::minimize_to_tray(), &theme.font_family, 12.5, true);
+                let tray_w = (tw + 28.0).max(112.0);
+                let tray_r = Rect::new(mx + mw - tray_w - 20.0, my + mh - 48.0, tray_w, 34.0);
                 let quit_r = Rect::new(tray_r.x - 84.0, tray_r.y, 76.0, 34.0);
                 let cancel_r = Rect::new(quit_r.x - 76.0, tray_r.y, 68.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(cr, quit_r, "退出", false, true, theme);
-                self.draw_button(cr, tray_r, "最小化到托盘", true, false, theme);
+                self.draw_button(cr, cancel_r, tr::cancel(), false, false, theme);
+                self.draw_button(cr, quit_r, tr::quit(), false, true, theme);
+                self.draw_button(cr, tray_r, tr::minimize_to_tray(), true, false, theme);
                 self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
                 self.push_hit(quit_r, HitAction::ModalSecondary, CursorShape::Pointer);
                 self.push_hit(tray_r, HitAction::ModalConfirm, CursorShape::Pointer);
@@ -2356,44 +2375,44 @@ impl UiState {
                 let mh = 376.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "设置", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::settings(), theme);
 
-                cr.draw_text("默认下载目录", mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::default_dir(), mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp0 = Rect::new(mx + 20.0, my + 74.0, mw - 104.0, 32.0);
                 self.draw_input_box(cr, inp0, download_dir, "~/Downloads", *focus == 0, theme);
                 self.push_hit(inp0, HitAction::ModalFocus(0), CursorShape::Text);
 
                 let dir_r = Rect::new(inp0.x + inp0.w + 8.0, inp0.y, 56.0, 32.0);
-                self.draw_button(cr, dir_r, "浏览", false, false, theme);
+                self.draw_button(cr, dir_r, tr::browse(), false, false, theme);
                 self.push_hit(dir_r, HitAction::ModalBrowseDir, CursorShape::Pointer);
 
                 let half_w = (mw - 52.0) * 0.5;
-                cr.draw_text("下载限速 (KB/s，0 为不限)", mx + 20.0, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::download_limit(), mx + 20.0, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp1 = Rect::new(mx + 20.0, my + 140.0, half_w, 32.0);
                 self.draw_input_box(cr, inp1, down_limit, "0", *focus == 1, theme);
                 self.push_hit(inp1, HitAction::ModalFocus(1), CursorShape::Text);
 
-                cr.draw_text("上传限速 (KB/s，0 为不限)", mx + 32.0 + half_w, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::upload_limit(), mx + 32.0 + half_w, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp2 = Rect::new(mx + 32.0 + half_w, my + 140.0, half_w, 32.0);
                 self.draw_input_box(cr, inp2, up_limit, "0", *focus == 2, theme);
                 self.push_hit(inp2, HitAction::ModalFocus(2), CursorShape::Text);
 
-                cr.draw_text("限速模式下载 (KB/s)", mx + 20.0, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::slow_download(), mx + 20.0, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp3 = Rect::new(mx + 20.0, my + 206.0, half_w, 32.0);
                 self.draw_input_box(cr, inp3, alt_down_limit, "512", *focus == 3, theme);
                 self.push_hit(inp3, HitAction::ModalFocus(3), CursorShape::Text);
 
-                cr.draw_text("限速模式上传 (KB/s)", mx + 32.0 + half_w, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::slow_upload(), mx + 32.0 + half_w, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let inp4 = Rect::new(mx + 32.0 + half_w, my + 206.0, half_w, 32.0);
                 self.draw_input_box(cr, inp4, alt_up_limit, "128", *focus == 4, theme);
                 self.push_hit(inp4, HitAction::ModalFocus(4), CursorShape::Text);
 
                 // Close behavior selector
-                cr.draw_text("关闭时", mx + 20.0, my + 252.0, &theme.font_family, 12.5, theme.text_dim, false, None);
+                cr.draw_text(tr::on_close(), mx + 20.0, my + 252.0, &theme.font_family, 12.5, theme.text_dim, false, None);
                 let opts = [
-                    (CloseAction::Ask, "每次询问"),
-                    (CloseAction::MinimizeToTray, "最小化到托盘"),
-                    (CloseAction::Quit, "直接退出"),
+                    (CloseAction::Ask, tr::ask_every_time()),
+                    (CloseAction::MinimizeToTray, tr::minimize_to_tray()),
+                    (CloseAction::Quit, tr::quit_directly()),
                 ];
                 let seg_w = (mw - 56.0) / 3.0;
                 for (i, (act, label)) in opts.iter().enumerate() {
@@ -2423,30 +2442,30 @@ impl UiState {
 
                 let ok_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
                 let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(cr, ok_r, "保存", true, false, theme);
+                self.draw_button(cr, cancel_r, tr::cancel(), false, false, theme);
+                self.draw_button(cr, ok_r, tr::save(), true, false, theme);
                 self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
                 self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
             }
             Modal::Shortcuts => {
                 let mw = 420.0_f64.min(w - 32.0);
                 let rows = [
-                    ("Ctrl + O", "添加任务"),
-                    ("Ctrl + V", "粘贴磁力链接"),
-                    ("/", "搜索任务"),
-                    ("Space", "暂停 / 继续选中任务"),
-                    ("I", "显示 / 隐藏详情"),
-                    ("Delete", "移除选中任务"),
-                    ("Ctrl + ,", "打开设置"),
-                    ("F1", "查看快捷键"),
-                    ("Esc", "关闭弹窗或菜单"),
-                    ("Ctrl + Q", "退出"),
+                    ("Ctrl + O", tr::add_task()),
+                    ("Ctrl + V", tr::key_paste()),
+                    ("/", tr::key_search()),
+                    ("Space", tr::key_pause()),
+                    ("I", tr::key_details()),
+                    ("Delete", tr::key_remove()),
+                    ("Ctrl + ,", tr::key_settings()),
+                    ("F1", tr::key_shortcuts()),
+                    ("Esc", tr::key_escape()),
+                    ("Ctrl + Q", tr::quit()),
                 ];
                 let row_h = 28.0;
                 let mh = 114.0 + rows.len() as f64 * row_h;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "快捷键", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::shortcuts(), theme);
 
                 for (i, (key, desc)) in rows.iter().enumerate() {
                     let cy = my + 66.0 + i as f64 * row_h;
@@ -2459,7 +2478,7 @@ impl UiState {
                 }
 
                 let close_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                self.draw_button(cr, close_r, "关闭", false, false, theme);
+                self.draw_button(cr, close_r, tr::close(), false, false, theme);
                 self.push_hit(close_r, HitAction::ModalCancel, CursorShape::Pointer);
             }
             Modal::About => {
@@ -2467,17 +2486,17 @@ impl UiState {
                 let mh = 236.0;
                 let mx = (w - mw) * 0.5;
                 let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "关于 种子下载器", theme);
+                self.draw_modal_shell(cr, mx, my, mw, mh, tr::about(), theme);
 
                 let cx = mx + mw * 0.5;
                 cr.fill_rounded_rect(cx - 24.0, my + 56.0, 48.0, 48.0, 12.0, theme.card);
                 cr.stroke_rounded_rect(cx - 23.5, my + 56.5, 47.0, 47.0, 12.0, 1.0, theme.border_subtle);
                 draw_down_arrow(cr, cx, my + 80.0, 11.0, theme.accent);
 
-                let ver = format!("种子下载器  {}", env!("CARGO_PKG_VERSION"));
+                let ver = format!("{}  {}", tr::app_name(), env!("CARGO_PKG_VERSION"));
                 cr.draw_text_centered(&ver, cx, my + 124.0, &theme.font_family, 14.5, theme.text, true);
                 cr.draw_text_centered(
-                    "轻量、极速的 Wayland 原生 BitTorrent 客户端",
+                    tr::tagline(),
                     cx,
                     my + 148.0,
                     &theme.font_family,
@@ -2486,7 +2505,7 @@ impl UiState {
                     false,
                 );
                 cr.draw_text_centered(
-                    "纯 Rust · MIT 许可证",
+                    tr::license_line(),
                     cx,
                     my + 170.0,
                     &theme.font_family,
@@ -2496,7 +2515,7 @@ impl UiState {
                 );
 
                 let close_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                self.draw_button(cr, close_r, "关闭", false, false, theme);
+                self.draw_button(cr, close_r, tr::close(), false, false, theme);
                 self.push_hit(close_r, HitAction::ModalCancel, CursorShape::Pointer);
             }
         }

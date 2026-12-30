@@ -15,5 +15,7 @@ Type=Application
 Categories=Network;FileTransfer;P2P;
 MimeType=application/x-bittorrent;x-scheme-handler/magnet;
 StartupWMClass=srstorrent
-Keywords=srstorrent;torrent;bittorrent;magnet;download;p2p;种子;磁力;下载;
+Keywords=srstorrent;torrent;bittorrent;magnet;download;p2p;
+Keywords[zh_CN]=srstorrent;torrent;bittorrent;magnet;download;p2p;种子;磁力;下载;
+Keywords[zh_TW]=srstorrent;torrent;bittorrent;magnet;download;p2p;種子;磁力;下載;
 

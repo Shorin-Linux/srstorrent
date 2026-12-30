@@ -13,6 +13,7 @@ use librqbit::{
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::config::AppConfig;
+use crate::tr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TorrentPhase {
@@ -178,7 +179,7 @@ impl EngineHandle {
                     Ok(rt) => rt,
                     Err(e) => {
                         if let Ok(mut s) = snap_clone.lock() {
-                            s.status_message = Some(format!("Tokio 启动失败: {e}"));
+                            s.status_message = Some(tr::tokio_failed(e));
                         }
                         signal_fd(wake_raw_fd);
                         return;
@@ -220,7 +221,7 @@ impl EngineHandle {
                         Ok(s) => s,
                         Err(e) => {
                             if let Ok(mut s) = snap_clone.lock() {
-                                s.status_message = Some(format!("BT 引擎初始化失败: {e}"));
+                                s.status_message = Some(tr::session_failed(e));
                             }
                             signal_fd(wake_raw_fd);
                             return;
@@ -299,7 +300,7 @@ impl EngineHandle {
                                         for h in handles {
                                             let _ = session.pause(&h).await;
                                         }
-                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, Some("已暂停全部任务".into()));
+                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, Some(tr::all_paused().into()));
                                         signal_fd(wake_raw_fd);
                                     }
                                     EngineCommand::ResumeAll => {
@@ -307,7 +308,7 @@ impl EngineHandle {
                                         for h in handles {
                                             let _ = session.unpause(&h).await;
                                         }
-                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, Some("已恢复全部任务".into()));
+                                        refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, Some(tr::all_resumed().into()));
                                         signal_fd(wake_raw_fd);
                                     }
                                     EngineCommand::Delete { id, delete_files } => {
@@ -315,8 +316,8 @@ impl EngineHandle {
                                         speed_hist.remove(&id);
                                         known_finished.remove(&id);
                                         let msg = match res {
-                                            Ok(()) => Some(if delete_files { "已删除任务及本地文件".into() } else { "已移除任务".into() }),
-                                            Err(e) => Some(format!("删除失败: {e}")),
+                                            Ok(()) => Some(if delete_files { tr::files_deleted().into() } else { tr::task_removed().into() }),
+                                            Err(e) => Some(tr::delete_failed(e)),
                                         };
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, msg);
                                         signal_fd(wake_raw_fd);
@@ -362,7 +363,7 @@ impl EngineHandle {
                                                         .filter(|i| !valid.contains(i))
                                                         .count();
                                                     if remaining == 0 {
-                                                        toast_msg = Some("至少保留一个下载文件".into());
+                                                        toast_msg = Some(tr::keep_one_file().into());
                                                     } else {
                                                         for i in valid {
                                                             selected.remove(&i);
@@ -403,7 +404,7 @@ impl EngineHandle {
                 });
                 rt.shutdown_timeout(Duration::from_millis(200));
             })
-            .map_err(|e| format!("无法启动 BT 引擎线程: {e}"))?;
+            .map_err(tr::engine_thread_failed)?;
 
         Ok(Self {
             tx,
@@ -437,7 +438,7 @@ async fn handle_add(
 ) -> Option<String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
-        return Some("请输入磁力链接或种子路径".into());
+        return Some(tr::target_missing().into());
     }
     let add = if trimmed.starts_with("magnet:?")
         || trimmed.starts_with("http://")
@@ -447,7 +448,7 @@ async fn handle_add(
     } else {
         match AddTorrent::from_local_filename(trimmed) {
             Ok(a) => a,
-            Err(e) => return Some(format!("读取种子文件失败: {e}")),
+            Err(e) => return Some(tr::torrent_read_failed(e)),
         }
     };
 
@@ -469,12 +470,12 @@ async fn handle_add(
     match session.add_torrent(add, Some(opts)).await {
         Ok(resp) => {
             if resp.into_handle().is_some() {
-                Some("已添加下载任务".into())
+                Some(tr::task_added().into())
             } else {
-                Some("任务已解析".into())
+                Some(tr::task_parsed().into())
             }
         }
-        Err(e) => Some(format!("添加任务失败: {e}")),
+        Err(e) => Some(tr::add_failed(e)),
     }
 }
 
@@ -493,7 +494,7 @@ async fn handle_inspect(session: &Arc<Session>, seq: u64, target: &str) -> Torre
                     seq,
                     name: String::new(),
                     files: Vec::new(),
-                    error: Some(format!("读取种子失败: {e}")),
+                    error: Some(tr::torrent_read_failed(e)),
                 };
             }
         }
@@ -510,7 +511,7 @@ async fn handle_inspect(session: &Arc<Session>, seq: u64, target: &str) -> Torre
                 .info
                 .name()
                 .map(|c| c.into_owned())
-                .unwrap_or_else(|| "未命名种子".into());
+                .unwrap_or_else(|| tr::unnamed_torrent().into());
             let files = resp
                 .info
                 .iter_file_details()
@@ -533,13 +534,13 @@ async fn handle_inspect(session: &Arc<Session>, seq: u64, target: &str) -> Torre
             seq,
             name: String::new(),
             files: Vec::new(),
-            error: Some("该任务已在下载列表中".into()),
+            error: Some(tr::already_added().into()),
         },
         Err(e) => TorrentPreview {
             seq,
             name: String::new(),
             files: Vec::new(),
-            error: Some(format!("解析失败: {e}")),
+            error: Some(tr::parse_failed(e)),
         },
     }
 }
@@ -600,7 +601,7 @@ fn refresh_snapshot(
                 .unwrap_or_else(|| format!("magnet:{}", &handle.info_hash().as_string()[..12]));
 
             if notify_on_finish && st.finished && known_finished.insert(id) {
-                send_desktop_notification("下载完成", &name);
+                send_desktop_notification(tr::download_complete(), &name);
             }
 
             let selected_set: Option<HashSet<usize>> =
