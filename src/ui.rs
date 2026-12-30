@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, CloseAction, format_bytes, format_eta, format_speed};
 use crate::engine::{EngineSnapshot, PreviewFile, TorrentPhase, TorrentPreview, TorrentView};
-use crate::ffi::{Context, Layer, set_smoothing};
+use crate::ffi::{Context, Layer, rounded_rows, set_smoothing};
+use crate::float::Area;
 use crate::icons::{self, Icon};
 use crate::selection::Selection;
 use crate::theme::{Rgba, Theme};
@@ -44,6 +45,16 @@ impl Rect {
 
     pub fn contains(&self, px: f64, py: f64) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    fn grown(&self, by: f64) -> Rect {
+        Rect::new(self.x - by, self.y - by, self.w + by * 2.0, self.h + by * 2.0)
+    }
+
+    /// As much as it takes for both.
+    fn with(&self, o: Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect::new(x, y, (self.x + self.w).max(o.x + o.w) - x, (self.y + self.h).max(o.y + o.h) - y)
     }
 
     /// The part of it that's in another one.
@@ -301,6 +312,9 @@ pub struct UiState {
     shown_menu: Option<(OpenMenu, MenuLayout)>,
     leaving: Option<Leaving>,
     main_menu_at: Rect,
+    /// Whether menus and dialogs have surfaces of their own, and where the dialog is.
+    pub apart: bool,
+    dialog_at: Option<Rect>,
     scrollbar_until: Option<Instant>,
     scrollbar_t: f32,
     /// How far each ring is drawn, and how much of it can be seen.
@@ -358,6 +372,8 @@ impl UiState {
             shown_menu: None,
             leaving: None,
             main_menu_at: Rect::new(0.0, 0.0, 0.0, 0.0),
+            apart: false,
+            dialog_at: None,
             scrollbar_until: None,
             scrollbar_t: 0.0,
             rings: HashMap::new(),
@@ -909,7 +925,6 @@ impl UiState {
         w: f64,
         h: f64,
         theme: &Theme,
-        cfg: &AppConfig,
         snap: &EngineSnapshot,
     ) {
         let m = &theme.m;
@@ -947,11 +962,18 @@ impl UiState {
             cr.restore();
         }
         if show_status {
-            self.draw_status_bar(cr, w, h, theme, cfg, snap);
+            self.draw_status_bar(cr, w, h, theme, snap);
         }
 
-        self.draw_menus(cr, w, h, theme, cfg, snap);
+        self.turn_menus(cr, w, h, theme, snap);
+        // What's on a surface of its own only leaves here where it can be pressed.
+        if self.apart {
+            cr.nowhere(|cr| self.draw_menus(cr, theme));
+        } else {
+            self.draw_menus(cr, theme);
+        }
 
+        self.dialog_at = None;
         if self.modal_t > 0.0 {
             let is_active = self.modal.is_some();
             let modal_opt = if is_active { self.modal.take() } else { self.closing_modal.take() };
@@ -964,7 +986,13 @@ impl UiState {
                 (self.still, self.quiet) = (!is_active, !is_active);
                 cr.save();
                 cr.set_alpha(alpha);
-                self.draw_modal(cr, w, h, theme, &modal);
+                cr.fill_rect(0.0, 0.0, w, h, Rgba(0, 0, 0, 89));
+                self.push_hit(Rect::new(0.0, 0.0, w, h), HitAction::ModalCancel, CursorShape::Default);
+                if !self.apart {
+                    self.draw_modal(cr, w, h, theme, &modal);
+                } else if is_active {
+                    cr.nowhere(|cr| self.draw_modal(cr, w, h, theme, &modal));
+                }
                 cr.restore();
                 self.quiet = false;
                 if is_active {
@@ -976,22 +1004,13 @@ impl UiState {
                     self.closing_modal = Some(modal);
                 }
             }
-            if let Some(toast) = self.active_toast() {
-                let (pad, high) = (12.0, m.line(m.small) + 14.0);
-                let wide = (cr.measure_text(toast, m.small, false).0 + pad * 2.0).min(w - 40.0);
-                let r = Rect::new((w - wide) * 0.5, h - high - 22.0, wide, high);
-                cr.save();
-                cr.set_alpha(self.toast_alpha());
-                draw_floating(cr, r, m.item, 20.0, theme);
-                cr.draw_text_vcentered(toast, r.x + pad, r.y + r.h * 0.5, m.small, theme.text, false, Some(r.w - pad * 2.0));
-                cr.restore();
-            }
+            self.draw_toast(cr, w, h, theme);
         }
     }
 
-    /// The menu that's open, and the last one on its way out. That one is only a picture: it takes no clicks, and it's
+    /// Which menu is open, and what becomes of the last one. That one is only a picture: it takes no clicks, and it's
     /// shrunk as a whole, so that its words don't jitter.
-    fn draw_menus(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, cfg: &AppConfig, snap: &EngineSnapshot) {
+    fn turn_menus(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, snap: &EngineSnapshot) {
         let open = match &self.context_menu {
             Some(c) => Some(OpenMenu::Context(c.clone())),
             None => self.main_menu_open.then_some(OpenMenu::Main),
@@ -1001,29 +1020,85 @@ impl UiState {
             if let Some((_, layout)) = self.shown_menu.take()
                 && self.motion > 0.0
             {
-                const SHADOW: f64 = MENU_SHADOW * 1.25 + 2.0;
-                let r = layout.rect;
+                let r = layout.rect.grown(reach_of(MENU_SHADOW));
                 (self.quiet, self.still) = (true, false);
-                let picture = cr.layer(r.x - SHADOW, r.y - SHADOW, r.w + SHADOW * 2.0, r.h + SHADOW * 2.0, |cr| {
-                    self.draw_menu(cr, theme, &layout);
-                });
+                let whole = !self.apart;
+                let picture = cr.layer(r.x, r.y, r.w, r.h, |cr| self.draw_menu(cr, theme, &layout, whole));
                 self.quiet = false;
-                self.leaving = picture.map(|picture| Leaving { picture, at: layout.at, t: 0.0 });
+                self.leaving = picture.map(|picture| Leaving { picture, rect: layout.rect, at: layout.at, t: 0.0 });
                 self.animating |= self.leaving.is_some();
             }
         }
+        self.shown_menu = open.and_then(|menu| Some((menu.clone(), self.lay_menu(cr, w, h, theme, snap, &menu)?)));
+    }
+
+    fn draw_menus(&mut self, cr: &Context, theme: &Theme) {
         if let Some(l) = &self.leaving {
-            // Quickly at first.
-            let far = 1.0 - (1.0 - l.t.min(1.0)).powi(2);
-            cr.draw_layer(&l.picture, l.at, 1.0 - (1.0 - MENU_LEAVES_AT) * far, 1.0 - far);
+            let far = l.far();
+            if self.apart {
+                // The blur behind it can't fade, so its ground doesn't either: they get smaller, and go together.
+                let (r, k) = (l.shrunk(), l.size() as f64);
+                draw_floating(cr, r, theme.m.outer * k, MENU_SHADOW * k, theme, theme.glass);
+            }
+            cr.draw_layer(&l.picture, l.at, l.size(), 1.0 - far);
         }
-        if let Some(menu) = open
-            && let Some(layout) = self.lay_menu(cr, w, h, theme, cfg, snap, &menu)
-        {
+        if let Some((menu, layout)) = self.shown_menu.take() {
             self.still = self.modal.is_some();
-            self.draw_menu(cr, theme, &layout);
+            self.draw_menu(cr, theme, &layout, true);
             self.shown_menu = Some((menu, layout));
         }
+    }
+
+    /// What has a surface of its own now: a menu, and a dialog.
+    pub fn float_areas(&self, theme: &Theme) -> [Option<Area>; 2] {
+        if !self.apart {
+            return [None, None];
+        }
+        let area = |parts: &[(Rect, Rect)], shadow: f64| {
+            let all = parts.iter().map(|p| p.0.grown(reach_of(shadow))).reduce(|a, b| a.with(b))?;
+            let (x, y) = (all.x.floor(), all.y.floor());
+            Some(Area {
+                place: (x as i32, y as i32, (all.x + all.w - x).ceil() as i32, (all.y + all.h - y).ceil() as i32),
+                behind: parts.iter().flat_map(|(_, r)| rounded_rows(r.x, r.y, r.w, r.h, theme.m.outer)).collect(),
+            })
+        };
+        let menus: Vec<_> = self
+            .leaving
+            .iter()
+            .map(|l| (l.rect, l.shrunk()))
+            .chain(self.shown_menu.iter().map(|(_, l)| (l.rect, l.rect)))
+            .collect();
+        let dialog: Vec<_> = self.dialog_at.iter().map(|r| (*r, *r)).collect();
+        [area(&menus, MENU_SHADOW), area(&dialog, DIALOG_SHADOW)]
+    }
+
+    /// Draws one of those, where it would be in the window.
+    pub fn draw_float(&mut self, at: usize, cr: &Context, w: f64, h: f64, theme: &Theme) {
+        let still = self.still;
+        self.quiet = true;
+        if at == 0 {
+            self.draw_menus(cr, theme);
+        } else if let Some(modal) = self.modal.take() {
+            self.still = false;
+            self.draw_modal(cr, w, h, theme, &modal);
+            self.modal = Some(modal);
+            self.draw_toast(cr, w, h, theme);
+        }
+        (self.quiet, self.still) = (false, still);
+    }
+
+    /// Over a dialog, as the bar below is dark then.
+    fn draw_toast(&self, cr: &Context, w: f64, h: f64, theme: &Theme) {
+        let Some(toast) = self.active_toast() else { return };
+        let m = &theme.m;
+        let (pad, high) = (12.0, m.line(m.small) + 14.0);
+        let wide = (cr.measure_text(toast, m.small, false).0 + pad * 2.0).min(w - 40.0);
+        let r = Rect::new((w - wide) * 0.5, h - high - 22.0, wide, high);
+        cr.save();
+        cr.set_alpha(self.toast_alpha());
+        draw_floating(cr, r, m.item, 20.0, theme, theme.menu);
+        cr.draw_text_vcentered(toast, r.x + pad, r.y + r.h * 0.5, m.small, theme.text, false, Some(r.w - pad * 2.0));
+        cr.restore();
     }
 
     fn push_hit(&mut self, rect: Rect, action: HitAction, cursor: CursorShape) {
@@ -1103,8 +1178,15 @@ impl UiState {
             .collect();
         if kinds.len() >= 2 {
             let mut x = add.x + add.w + 8.0;
-            for tab in std::iter::once(FilterTab::All).chain(kinds) {
-                let wide = cr.measure_text(tab.label(), m.size, false).0 + 24.0;
+            let tabs: Vec<_> = std::iter::once(FilterTab::All)
+                .chain(kinds)
+                .map(|tab| (tab, cr.measure_text(tab.label(), m.size, false).0))
+                .collect();
+            // Closer together before one is left out.
+            let all: f64 = tabs.iter().map(|(_, wide)| wide + 28.0).sum();
+            let pad = if x + all - 4.0 > right - 8.0 { 14.0 } else { 24.0 };
+            for (tab, wide) in tabs {
+                let wide = wide + pad;
                 if x + wide > right - 8.0 {
                     break;
                 }
@@ -1594,9 +1676,11 @@ impl UiState {
         })
     }
 
-    fn draw_menu(&mut self, cr: &Context, theme: &Theme, menu: &MenuLayout) {
+    fn draw_menu(&mut self, cr: &Context, theme: &Theme, menu: &MenuLayout, whole: bool) {
         let (m, r) = (&theme.m, menu.rect);
-        draw_floating(cr, r, m.outer, MENU_SHADOW, theme);
+        if whole {
+            draw_floating(cr, r, m.outer, MENU_SHADOW, theme, if self.apart { theme.glass } else { theme.menu });
+        }
         self.push_hit(r, HitAction::None, CursorShape::Default);
         let radius = m.nested(m.outer, MENU_PAD);
         let mut y = r.y + MENU_PAD;
@@ -1627,9 +1711,6 @@ impl UiState {
 
     fn draw_modal(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, modal: &Modal) {
         let m = &theme.m;
-        cr.fill_rect(0.0, 0.0, w, h, Rgba(0, 0, 0, 89));
-        self.push_hit(Rect::new(0.0, 0.0, w, h), HitAction::ModalCancel, CursorShape::Default);
-
         let (line, field_h) = (m.line(m.size), m.high(38.0));
         match modal {
             Modal::Add {
@@ -1835,7 +1916,8 @@ impl UiState {
         let (dw, dh) = (wide.min(w - 16.0), dialog_h(theme, body));
         // The title stays in sight if nothing else does.
         let r = Rect::new((w - dw) * 0.5, ((h - dh) * 0.5).max(8.0), dw, dh);
-        draw_floating(cr, r, m.outer, 40.0, theme);
+        draw_floating(cr, r, m.outer, DIALOG_SHADOW, theme, if self.apart { theme.frost } else { theme.menu });
+        self.dialog_at = Some(r);
         self.push_hit(r, HitAction::None, CursorShape::Default);
         let line = m.line(m.size);
         cr.draw_text_vcentered(title, r.x + DIALOG_PAD, r.y + DIALOG_PAD + line * 0.5, m.size, theme.text, true, Some(r.w - DIALOG_PAD * 2.0));
@@ -1897,9 +1979,15 @@ const RING: f64 = 26.0;
 const MENU_PAD: f64 = 6.0;
 const MENU_LINE: f64 = 9.0;
 const MENU_SHADOW: f64 = 24.0;
+const DIALOG_SHADOW: f64 = 40.0;
 /// A menu that closes gets this small while it fades, and takes this long.
 const MENU_LEAVES_AT: f32 = 0.95;
 const MENU_LEAVES_IN: f32 = 0.12;
+
+/// How far a shadow can be seen.
+fn reach_of(shadow: f64) -> f64 {
+    shadow * 1.25 + 2.0
+}
 
 fn header_h(theme: &Theme) -> f64 {
     theme.m.high(38.0) + PAD * 2.0
@@ -1954,8 +2042,25 @@ enum MenuEntry {
 
 struct Leaving {
     picture: Layer,
+    rect: Rect,
     at: (f64, f64),
     t: f32,
+}
+
+impl Leaving {
+    /// Quickly at first.
+    fn far(&self) -> f32 {
+        1.0 - (1.0 - self.t.min(1.0)).powi(2)
+    }
+
+    fn size(&self) -> f32 {
+        1.0 - (1.0 - MENU_LEAVES_AT) * self.far()
+    }
+
+    fn shrunk(&self) -> Rect {
+        let (r, k) = (self.rect, self.size() as f64);
+        Rect::new(self.at.0 + (r.x - self.at.0) * k, self.at.1 + (r.y - self.at.1) * k, r.w * k, r.h * k)
+    }
 }
 
 /// How much of a task is there.
@@ -1989,9 +2094,9 @@ fn draw_card(cr: &Context, r: Rect, theme: &Theme) {
 }
 
 /// The ground of menus, dialogs and notes.
-fn draw_floating(cr: &Context, r: Rect, radius: f64, shadow: f64, theme: &Theme) {
+fn draw_floating(cr: &Context, r: Rect, radius: f64, shadow: f64, theme: &Theme, ground: Rgba) {
     cr.shadow(r.x, r.y, r.w, r.h, radius, shadow);
-    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.menu);
+    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, ground);
     cr.border(r.x, r.y, r.w, r.h, radius, 1.0, theme.edge);
 }
 

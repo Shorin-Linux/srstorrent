@@ -29,6 +29,7 @@ use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2, zxdg_export
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use crate::ffi::{Context, Mods, Surface, Xkb};
+use crate::float::{Floats, Sheet};
 use crate::{tr, uri};
 
 pub const BTN_LEFT: u32 = 0x110;
@@ -58,6 +59,10 @@ pub enum WlEvent {
     Configure { width: u32, height: u32 },
     ScaleChanged,
     Close,
+    /// Something that floats can be drawn now, or not any more.
+    Redraw,
+    /// Another window has the keyboard.
+    FocusLost,
     PointerEnter { x: f64, y: f64 },
     PointerLeave,
     PointerMotion { x: f64, y: f64 },
@@ -99,7 +104,7 @@ impl Region {
         }
     }
 
-    fn to_buffer(self, scale: f64, w: u32, h: u32) -> (i32, i32, i32, i32) {
+    pub fn to_buffer(self, scale: f64, w: u32, h: u32) -> (i32, i32, i32, i32) {
         let lo = |v: f64, max: u32| (v * scale).floor().clamp(0.0, max as f64) as i32;
         let hi = |v: f64, max: u32| (v * scale).ceil().clamp(0.0, max as f64) as i32;
         let (x, y) = (lo(self.x0, w), lo(self.y0, h));
@@ -107,17 +112,17 @@ impl Region {
     }
 }
 
-struct ShmSlot {
+pub struct ShmSlot {
     stale: Option<Region>,
     fd: OwnedFd,
     pool: wl_shm_pool::WlShmPool,
-    ptr: *mut u8,
+    pub ptr: *mut u8,
     size: usize,
-    width: u32,
-    height: u32,
-    stride: u32,
-    buffer: wl_buffer::WlBuffer,
-    busy: Arc<AtomicBool>,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub buffer: wl_buffer::WlBuffer,
+    pub busy: Arc<AtomicBool>,
 }
 
 impl ShmSlot {
@@ -136,6 +141,15 @@ impl ShmSlot {
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        Self::with(shm, qh, width, height, wl_shm::Format::Xrgb8888)
+    }
+
+    /// One whose pixels say themselves how much of them there is.
+    pub fn see_through(shm: &wl_shm::WlShm, qh: &QueueHandle<WlState>, width: u32, height: u32) -> Result<Self, String> {
+        Self::with(shm, qh, width, height, wl_shm::Format::Argb8888)
+    }
+
+    fn with(shm: &wl_shm::WlShm, qh: &QueueHandle<WlState>, width: u32, height: u32, format: wl_shm::Format) -> Result<Self, String> {
         let (stride, size) = Self::layout(width, height)?;
         let fd = unsafe {
             let raw = libc::memfd_create(c"srstorrent-shm".as_ptr(), libc::MFD_CLOEXEC);
@@ -168,7 +182,7 @@ impl ShmSlot {
             width as i32,
             height as i32,
             stride as i32,
-            wl_shm::Format::Xrgb8888,
+            format,
             qh,
             busy.clone(),
         );
@@ -289,22 +303,23 @@ impl SeatEntry {
 }
 
 pub struct WlState {
-    compositor: Option<wl_compositor::WlCompositor>,
-    shm: Option<wl_shm::WlShm>,
-    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    pub compositor: Option<wl_compositor::WlCompositor>,
+    pub shm: Option<wl_shm::WlShm>,
+    pub wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_mgr: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     cursor_shape_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     fractional_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
-    viewporter: Option<wp_viewporter::WpViewporter>,
+    pub viewporter: Option<wp_viewporter::WpViewporter>,
     data_device_mgr: Option<wl_data_device_manager::WlDataDeviceManager>,
     exporter: Option<zxdg_exporter_v2::ZxdgExporterV2>,
     foreign_handle: Option<String>,
     viewport: Option<wp_viewport::WpViewport>,
     seats: Vec<SeatEntry>,
+    pub floats: Floats,
 
     surface: Option<wl_surface::WlSurface>,
-    xdg_surface: Option<xdg_surface::XdgSurface>,
+    pub xdg_surface: Option<xdg_surface::XdgSurface>,
     xdg_toplevel: Option<xdg_toplevel::XdgToplevel>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
 
@@ -322,7 +337,7 @@ pub struct WlState {
     pub height: u32,
     pub scale: f64,
     pub frame_pending: bool,
-    events: Vec<WlEvent>,
+    pub events: Vec<WlEvent>,
 }
 
 impl WlState {
@@ -341,6 +356,7 @@ impl WlState {
             foreign_handle: None,
             viewport: None,
             seats: Vec::new(),
+            floats: Floats::default(),
             surface: None,
             xdg_surface: None,
             xdg_toplevel: None,
@@ -371,10 +387,12 @@ impl WlState {
 }
 
 pub struct WaylandWindow {
-    conn: Connection,
+    /// Gone before the window they're above: a menu, and a dialog.
+    pub floats: [Option<Sheet>; 2],
+    pub conn: Connection,
     queue: EventQueue<WlState>,
-    qh: QueueHandle<WlState>,
-    state: WlState,
+    pub qh: QueueHandle<WlState>,
+    pub state: WlState,
     slots: [Option<ShmSlot>; 3],
     ready: Option<(usize, Region)>,
     shown: (u32, u32),
@@ -453,6 +471,7 @@ impl WaylandWindow {
         }
 
         Ok(Self {
+            floats: Default::default(),
             conn,
             queue,
             qh,
@@ -809,6 +828,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "wl_data_device_manager" => {
                     state.data_device_mgr = Some(registry.bind(name, version.min(3), qh, ()));
                 }
+                "ext_background_effect_manager_v1" => {
+                    state.floats.manager = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zxdg_exporter_v2" => {
                     state.exporter = Some(registry.bind(name, 1, qh, ()));
                 }
@@ -1144,6 +1166,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, usize> for WlState {
                 entry.repeat = None;
                 // They're sent again with the next focus.
                 entry.xkb.update_mods(0, 0, 0, 0);
+                state.events.push(WlEvent::FocusLost);
             }
             wl_keyboard::Event::Key {
                 key,

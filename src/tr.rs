@@ -136,7 +136,7 @@ srstorrent {version} - 极简、极速的 Wayland 原生 BitTorrent 客户端
     reading_torrent = "Reading the torrent… You can download it right away.", "正在解析种子内容，也可以直接下载…";
     save_to = "Save to", "保存目录";
     download_now = "Download", "直接下载";
-    cannot_read = "Can't read", "解析失败";
+    cannot_read = "Unreadable", "解析失败";
     show_files = "Show files", "解析文件";
     start_download = "Download", "开始下载";
 

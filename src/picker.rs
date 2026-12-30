@@ -91,10 +91,7 @@ impl Picker {
                     rt.block_on(ask(want, &parent, id, stopped))
                 });
             let _ = tx.send((id, outcome));
-            let val: u64 = 1;
-            unsafe {
-                libc::write(wake_fd, (&val as *const u64).cast(), 8);
-            }
+            crate::ipc::wake(wake_fd);
         });
         match thread {
             Ok(t) => self.thread = Some(t),

@@ -1,6 +1,7 @@
 mod config;
 mod engine;
 mod ffi;
+mod float;
 mod icons;
 mod ipc;
 mod look;
@@ -128,7 +129,7 @@ fn main() {
                 let empty_snap = EngineSnapshot::default();
                 if w.can_present()
                     && w.present(Region::FULL, |cr, ww, hh| {
-                        ui.render(cr, ww, hh, &theme, &cfg, &empty_snap);
+                        ui.render(cr, ww, hh, &theme, &empty_snap);
                     })
                     .is_ok()
                 {
@@ -318,13 +319,18 @@ fn main() {
                     tr::app_name().to_string()
                 };
                 win.set_title(&title);
+                ui.apart = win.floats();
                 if let Err(e) = win.present(Region::FULL, |cr, w, h| {
-                    ui.render(cr, w, h, &theme, &cfg, &snap);
+                    ui.render(cr, w, h, &theme, &snap);
                 }) {
                     eprintln!("{}", tr::render_error(e));
                     break;
                 }
                 dirty = false;
+                let (w, h) = (win.width() as f64, win.height() as f64);
+                for (i, area) in ui.float_areas(&theme).into_iter().enumerate() {
+                    dirty |= !win.show_float(i, area, |cr| ui.draw_float(i, cr, w, h, &theme));
+                }
             } else {
                 win.commit_ack();
             }
@@ -375,6 +381,12 @@ fn main() {
                             .map(|h| h.cursor)
                             .unwrap_or(CursorShape::Default);
                         win.set_cursor(cursor);
+                        dirty = true;
+                    }
+                    WlEvent::Redraw => dirty = true,
+                    WlEvent::FocusLost => {
+                        ui.context_menu = None;
+                        ui.main_menu_open = false;
                         dirty = true;
                     }
                     WlEvent::PointerLeave => {

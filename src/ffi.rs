@@ -267,7 +267,7 @@ impl Surface {
     }
 
     /// Draws as if the top left pixel here were this one of the window.
-    fn context_at(&self, origin: (i32, i32)) -> Context {
+    pub fn context_at(&self, origin: (i32, i32)) -> Context {
         Context {
             inner: RefCell::new(Canvas {
                 origin,
@@ -581,6 +581,28 @@ pub fn set_smoothing(s: f64) {
     SMOOTHING.set(s.clamp(0.0, 1.0) as f32);
 }
 
+/// The whole points inside of a rounded rectangle, as rows of it.
+pub fn rounded_rows(x: f64, y: f64, w: f64, h: f64, r: f64) -> Vec<(i32, i32, i32, i32)> {
+    let half = w.min(h) * 0.5;
+    let r = r.min(half);
+    let smooth = (SMOOTHING.get() as f64).min(half / r.max(0.01) - 1.0).max(0.0);
+    let (reach, p) = ((1.0 + smooth) * r, superellipse_power(smooth as f32) as f64);
+    let (up, down) = (|v: f64| (v - 0.01).ceil() as i32, |v: f64| (v + 0.01).floor() as i32);
+    let mut rows: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for row in up(y)..down(y + h) {
+        // How far into a corner its middle is.
+        let v = reach - (row as f64 + 0.5 - y).min(y + h - row as f64 - 0.5);
+        let inset = if v > 0.0 { reach * (1.0 - (1.0 - (v / reach).min(1.0).powf(p)).powf(1.0 / p)) } else { 0.0 };
+        let (from, to) = (up(x + inset), down(x + w - inset));
+        match rows.last_mut() {
+            Some(l) if l.0 == from && l.2 == to - from => l.3 += 1,
+            _ if to > from => rows.push((from, row, to - from, 1)),
+            _ => {}
+        }
+    }
+    rows
+}
+
 /// `u^p + v^p <= 1` is what's inside of a corner.
 fn superellipse_power(smooth: f32) -> f32 {
     2f32.ln() / -(1.0 - 0.29289 / (1.0 + smooth)).ln()
@@ -858,6 +880,17 @@ impl Context {
         }
     }
 
+    /// Goes through `draw` without anything to be seen of it.
+    pub fn nowhere(&self, draw: impl FnOnce(&Context)) {
+        let mut pixel = [0u32; 1];
+        // SAFETY: the pixel outlives the surface.
+        if let Some(surface) = unsafe { Surface::for_data(pixel.as_mut_ptr().cast(), 1, 1, 4) } {
+            let cr = surface.context();
+            cr.scale(self.inner.borrow().state.scale as f64, 1.0);
+            draw(&cr);
+        }
+    }
+
     /// What `draw` draws within this part of the window, by itself.
     pub fn layer(&self, x: f64, y: f64, w: f64, h: f64, draw: impl FnOnce(&Context)) -> Option<Layer> {
         let (scale, width, height) = {
@@ -892,8 +925,8 @@ impl Context {
             0.0,
             0.0,
             size,
-            layer.origin.0 as f32 * size + ax * k,
-            layer.origin.1 as f32 * size + ay * k,
+            layer.origin.0 as f32 * size + ax * k - c.origin.0 as f32,
+            layer.origin.1 as f32 * size + ay * k - c.origin.1 as f32,
         );
         let paint = PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
         let (w, h) = (c.width, c.height);
@@ -1239,5 +1272,37 @@ impl Drop for Xkb {
                 xkb_context_unref(self.ctx);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_lands_in_the_same_place_on_a_part() {
+        let at = |origin: (i32, i32)| {
+            let mut bytes = vec![0u8; 40 * 40 * 4];
+            // SAFETY: the bytes outlive the surface.
+            let surface = unsafe { Surface::for_data(bytes.as_mut_ptr(), 40, 40, 160) }.unwrap();
+            let cr = surface.context_at(origin);
+            let mut pixels = Pixmap::new(4, 4).unwrap();
+            pixels.fill(tiny_skia::Color::WHITE);
+            cr.draw_layer(&Layer { pixels, origin: (105, 210) }, (0.0, 0.0), 1.0, 1.0);
+            bytes.chunks(4).position(|p| p[3] != 0)
+        };
+        assert_eq!(at((100, 200)), Some(10 * 40 + 5));
+        assert_eq!(at((0, 0)), None);
+    }
+
+    #[test]
+    fn rows_fill_a_rounded_rectangle() {
+        let rows = rounded_rows(10.0, 20.0, 100.0, 60.0, 16.0);
+        assert_eq!(rows.iter().map(|r| r.3).sum::<i32>(), 60);
+        assert!(rows.iter().all(|r| r.0 >= 10 && r.0 + r.2 <= 110 && r.0 - 10 == 110 - r.0 - r.2));
+        // Narrow at the top, and all of it in the middle.
+        assert!(rows[0].0 > 14 && rows.iter().any(|r| (r.0, r.2) == (10, 100) && r.3 > 10));
+        assert_eq!(rounded_rows(0.0, 0.0, 30.0, 20.0, 0.0), [(0, 0, 30, 20)]);
+        assert!(rounded_rows(3.2, 3.2, 0.5, 0.5, 4.0).is_empty());
     }
 }

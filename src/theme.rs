@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::look::{Desktop, LookConfig, Metrics};
+use crate::look::{self, Desktop, LookConfig, Metrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
@@ -24,6 +24,10 @@ pub struct Theme {
     pub view: Rgba,
     /// Menus and dialogs.
     pub menu: Rgba,
+    /// The same where what's behind them is blurred.
+    pub glass: Rgba,
+    /// For dialogs. The window is dark behind them, and they have more to read.
+    pub frost: Rgba,
     pub text: Rgba,
     /// What explains something, and what can't be pressed now.
     pub dim: Rgba,
@@ -54,10 +58,11 @@ impl Theme {
         for p in &paths {
             parse_css_file(p, &mut defs, &mut visited, 0);
         }
-        Self::build(&defs, look, desktop, stamp)
+        let shared = std::fs::read_to_string(look::shared_file(&config_root())).ok().and_then(|t| look::shared_opacity(&t));
+        Self::build(&defs, shared, look, desktop, stamp)
     }
 
-    fn build(defs: &HashMap<String, String>, look: &LookConfig, desktop: &Desktop, stamp: Vec<Option<SystemTime>>) -> Self {
+    fn build(defs: &HashMap<String, String>, shared: Option<f64>, look: &LookConfig, desktop: &Desktop, stamp: Vec<Option<SystemTime>>) -> Self {
         let get = |names: &[&str]| names.iter().find_map(|n| resolve_color(n, defs, 0));
         // The user's colours say themselves whether they're dark.
         let own = get(&["view_bg_color", "window_bg_color", "theme_bg_color"]);
@@ -65,6 +70,7 @@ impl Theme {
         // A light look for those without any colours of their own.
         let airy = !dark && defs.is_empty();
         let pick = |names: &[&str], d: Rgb, l: Rgb| get(names).unwrap_or(if dark { d } else { l });
+        let glass = look.menu_opacity.filter(|v| v.is_finite()).or(shared).unwrap_or(0.7).clamp(0.0, 1.0) as f32;
         let solid = |c: Rgb| Rgba::rgb(c.0, c.1, c.2);
         let share = |c: Rgba, k: f32| c.with_alpha((255.0 * k).round() as u8);
 
@@ -81,6 +87,8 @@ impl Theme {
             chrome: solid(chrome),
             view: solid(view),
             menu: solid(menu),
+            glass: share(solid(menu), glass),
+            frost: share(solid(menu), glass.max(0.7)),
             text,
             dim: share(text, 0.7),
             off: share(text, 0.4),
@@ -131,7 +139,7 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
 /// When the colours changed last, and GTK's settings with the font.
 fn stamps() -> Vec<Option<SystemTime>> {
     let settings = ["gtk-3.0", "gtk-4.0"].map(|d| config_root().join(d).join("settings.ini"));
-    gtk_css_paths().iter().chain(&settings).map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect()
+    gtk_css_paths().iter().chain(&settings).chain([&look::shared_file(&config_root())]).map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect()
 }
 
 pub fn config_root() -> PathBuf {
@@ -289,7 +297,7 @@ mod tests {
             .into();
         for (defs, dark) in [(HashMap::new(), true), (HashMap::new(), false), (user, true)] {
             let desktop = Desktop { font_size: 14.0, dark, motion: true };
-            let t = Theme::build(&defs, &LookConfig::default(), &desktop, vec![]);
+            let t = Theme::build(&defs, None, &LookConfig::default(), &desktop, vec![]);
             for ground in [t.chrome, t.view, t.menu] {
                 let ground = (ground.0, ground.1, ground.2);
                 for under in [ground, over(t.field, ground), over(t.selected, ground)] {

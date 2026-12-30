@@ -17,11 +17,14 @@ pub struct LookConfig {
     pub font_size: Option<f64>,
     /// All animations take this many times as long. None at 0.
     pub motion: f64,
+    /// How much of their own ground menus and dialogs have, up to 1, where the compositor blurs what's behind them. What the
+    /// desktop's other programs have without it.
+    pub menu_opacity: Option<f64>,
 }
 
 impl Default for LookConfig {
     fn default() -> Self {
-        Self { radius: 16.0, smoothing: 0.45, density: 0.0, font_size: None, motion: 1.0 }
+        Self { radius: 16.0, smoothing: 0.45, density: 0.0, font_size: None, motion: 1.0, menu_opacity: None }
     }
 }
 
@@ -36,7 +39,19 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LookConfig, D::
         density: get("density").unwrap_or(d.density),
         font_size: get("font_size"),
         motion: get("motion").unwrap_or(d.motion),
+        menu_opacity: get("menu_opacity"),
     })
+}
+
+/// Where the desktop's programs keep what their menus have in common.
+pub fn shared_file(config_root: &Path) -> PathBuf {
+    config_root.join("qingqi").join("design.conf")
+}
+
+/// How see-through menus are, by that file.
+pub fn shared_opacity(text: &str) -> Option<f64> {
+    let line = text.lines().filter_map(|l| l.split('#').next()?.split_once('=')).rfind(|(k, _)| k.trim() == "menu-background-opacity")?;
+    line.1.trim().parse().ok().filter(|v| (0.0..=1.0).contains(v))
 }
 
 /// Ready to draw with.
@@ -177,6 +192,14 @@ fn font_size(name: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menus_are_as_see_through_as_the_desktops() {
+        assert_eq!(shared_opacity("# a = 1\nmenu-background-opacity = 0.27 # thin\nmenu-close-ms = 120\n"), Some(0.27));
+        for bad in ["", "menu-background-opacity = 7", "menu-background-opacity = much", "#menu-background-opacity = 0.3"] {
+            assert_eq!(shared_opacity(bad), None, "{bad}");
+        }
+    }
 
     const PLAIN: Desktop = Desktop { font_size: 14.0, dark: true, motion: true };
 
