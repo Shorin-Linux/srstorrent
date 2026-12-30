@@ -5,17 +5,10 @@ use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, CloseAction, format_bytes, format_eta, format_speed};
 use crate::engine::{EngineSnapshot, PreviewFile, TorrentPhase, TorrentPreview, TorrentView};
-use crate::ffi::Context;
+use crate::ffi::{Context, Layer, set_smoothing};
+use crate::icons::{self, Icon};
 use crate::theme::{Rgba, Theme};
 use crate::wayland::CursorShape;
-
-pub const HEADER_H: f64 = 50.0;
-pub const STATUS_H: f64 = 32.0;
-pub const INSPECTOR_H: f64 = 188.0;
-pub const ROW_H: f64 = 70.0;
-pub const ROW_GAP: f64 = 0.0;
-pub const LIST_PAD_X: f64 = 0.0;
-pub const LIST_PAD_Y: f64 = 4.0;
 
 // Animation timing aligned with bowu (crates/app/src/fade.rs)
 const ANIM_IN: f32 = 0.18;
@@ -49,6 +42,13 @@ impl Rect {
 
     pub fn contains(&self, px: f64, py: f64) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    /// The part of it that's in another one.
+    fn within(&self, o: Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let (w, h) = ((self.x + self.w).min(o.x + o.w) - x, (self.y + self.h).min(o.y + o.h) - y);
+        (w > 0.0 && h > 0.0).then_some(Rect { x, y, w, h })
     }
 }
 
@@ -184,7 +184,7 @@ pub enum Modal {
     About,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ContextMenu {
     pub x: f64,
     pub y: f64,
@@ -280,13 +280,22 @@ pub struct UiState {
     last_inspected_id: Option<usize>,
     modal_t: f32,
     closing_modal: Option<Modal>,
-    menu_t: f32,
-    closing_menu: Option<ContextMenu>,
-    main_menu_t: f32,
+    /// The menu that was drawn last, and the one before it while it's on its way out.
+    shown_menu: Option<OpenMenu>,
+    leaving: Option<Leaving>,
+    main_menu_at: Rect,
     scrollbar_until: Option<Instant>,
     scrollbar_t: f32,
     visual_progress: HashMap<usize, f64>,
-    row_hover_t: HashMap<usize, f32>,
+    /// Animations take this many times as long. None at 0.
+    motion: f32,
+    /// What's drawn now takes no clicks, or isn't lit by the pointer.
+    quiet: bool,
+    still: bool,
+    /// Where the details are. Empty without them.
+    pub inspector_rect: Rect,
+    /// How far the files of a torrent to be added can be scrolled.
+    add_scroll_max: f64,
 }
 
 impl UiState {
@@ -323,13 +332,17 @@ impl UiState {
             last_inspected_id: None,
             modal_t: 0.0,
             closing_modal: None,
-            menu_t: 0.0,
-            closing_menu: None,
-            main_menu_t: 0.0,
+            shown_menu: None,
+            leaving: None,
+            main_menu_at: Rect::new(0.0, 0.0, 0.0, 0.0),
             scrollbar_until: None,
             scrollbar_t: 0.0,
             visual_progress: HashMap::new(),
-            row_hover_t: HashMap::new(),
+            motion: 1.0,
+            quiet: false,
+            still: false,
+            inspector_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            add_scroll_max: 0.0,
         }
     }
 
@@ -342,13 +355,16 @@ impl UiState {
         self.animating
     }
 
-    pub fn tick_animations(&mut self, snap: &EngineSnapshot) -> bool {
+    pub fn tick_animations(&mut self, snap: &EngineSnapshot, motion: f32) -> bool {
+        self.motion = motion;
         let now = Instant::now();
         let dt = self
             .last_anim
             .replace(now)
             .map_or(0.008, |l| (now - l).as_secs_f32().min(ANIM_STEP));
         let mut moving = false;
+        // How far something gets in this frame that takes this long.
+        let part = |all: f32| if motion > 0.0 { dt / (all * motion) } else { 1.0 };
 
         // Auto-reset empty filter tab so user is never stuck on an empty tab
         if self.filter != FilterTab::All
@@ -364,14 +380,14 @@ impl UiState {
             self.last_inspected_id = self.selected_id;
             self.inspector_closing = false;
             if self.inspector_t < 1.0 {
-                self.inspector_t = (self.inspector_t + dt / ANIM_IN).min(1.0);
+                self.inspector_t = (self.inspector_t + part(ANIM_IN)).min(1.0);
                 if self.inspector_t < 1.0 {
                     moving = true;
                 }
             }
         } else if self.inspector_t > 0.0 {
             self.inspector_closing = true;
-            self.inspector_t = (self.inspector_t - dt / ANIM_OUT).max(0.0);
+            self.inspector_t = (self.inspector_t - part(ANIM_OUT)).max(0.0);
             if self.inspector_t > 0.0 {
                 moving = true;
             } else {
@@ -387,7 +403,7 @@ impl UiState {
                 self.closing_modal = None;
             }
             if self.modal_t < 1.0 {
-                self.modal_t = (self.modal_t + dt / ANIM_IN).min(1.0);
+                self.modal_t = (self.modal_t + part(ANIM_IN)).min(1.0);
                 if self.modal_t < 1.0 {
                     moving = true;
                 }
@@ -396,7 +412,7 @@ impl UiState {
             if self.closing_modal.is_none() {
                 self.modal_t = 0.0;
             } else {
-                self.modal_t = (self.modal_t - dt / ANIM_OUT).max(0.0);
+                self.modal_t = (self.modal_t - part(ANIM_OUT)).max(0.0);
                 if self.modal_t > 0.0 {
                     moving = true;
                 } else {
@@ -405,42 +421,19 @@ impl UiState {
             }
         }
 
-        // 3. Context menu fade-in / fade-out
-        if self.context_menu.is_some() {
-            self.closing_menu = self.context_menu.clone();
-            if self.menu_t < 1.0 {
-                self.menu_t = (self.menu_t + dt / ANIM_IN).min(1.0);
-                if self.menu_t < 1.0 {
-                    moving = true;
-                }
+        // 3. A menu on its way out
+        if let Some(l) = &mut self.leaving {
+            l.t += part(MENU_LEAVES_IN);
+            if l.t >= 1.0 {
+                self.leaving = None;
             }
-        } else if self.menu_t > 0.0 {
-            self.menu_t = (self.menu_t - dt / ANIM_OUT).max(0.0);
-            if self.menu_t > 0.0 {
-                moving = true;
-            } else {
-                self.closing_menu = None;
-            }
-        }
-
-        // 3b. Top-right main menu fade-in / fade-out
-        if self.main_menu_open {
-            if self.main_menu_t < 1.0 {
-                self.main_menu_t = (self.main_menu_t + dt / ANIM_IN).min(1.0);
-                if self.main_menu_t < 1.0 {
-                    moving = true;
-                }
-            }
-        } else if self.main_menu_t > 0.0 {
-            self.main_menu_t = (self.main_menu_t - dt / ANIM_OUT).max(0.0);
-            if self.main_menu_t > 0.0 {
-                moving = true;
-            }
+            // Once more without it.
+            moving = true;
         }
 
         // 4. Smooth scrolling + bowu auto-hiding scrollbar
         let diff = self.scroll_target - self.scroll_y;
-        if diff.abs() > 0.25 {
+        if diff.abs() > 0.25 && motion > 0.0 {
             let alpha = 1.0 - (-18.0_f64 * dt as f64).exp();
             self.scroll_y += diff * alpha;
             moving = true;
@@ -453,9 +446,9 @@ impl UiState {
         }
         let prev_bar = self.scrollbar_t;
         self.scrollbar_t = if bar_on {
-            (self.scrollbar_t + dt / ANIM_IN).min(1.0)
+            (self.scrollbar_t + part(ANIM_IN)).min(1.0)
         } else {
-            (self.scrollbar_t - dt / ANIM_OUT).max(0.0)
+            (self.scrollbar_t - part(ANIM_OUT)).max(0.0)
         };
         if self.scrollbar_t != prev_bar || (bar_on && self.scrollbar_t < 1.0) {
             moving = true;
@@ -467,7 +460,7 @@ impl UiState {
             let target = t.progress_ratio();
             let cur = self.visual_progress.entry(t.id).or_insert(target);
             let d = target - *cur;
-            if d.abs() > 0.0005 {
+            if d.abs() > 0.0005 && motion > 0.0 {
                 *cur += d * p_alpha;
                 moving = true;
             } else {
@@ -477,23 +470,7 @@ impl UiState {
         self.visual_progress
             .retain(|id, _| snap.torrents.iter().any(|t| t.id == *id));
 
-        // 6. Row hover/action fade
-        self.row_hover_t
-            .retain(|id, _| snap.torrents.iter().any(|t| t.id == *id));
-        for t in &snap.torrents {
-            let cur = self.row_hover_t.entry(t.id).or_insert(0.0);
-            let is_sel = self.selected_id == Some(t.id);
-            let target = if is_sel { 1.0 } else { 0.0 };
-            // Note: pointer hover target is updated during draw_list; here we advance decay
-            if *cur != target && is_sel {
-                *cur = (*cur + dt / ANIM_IN).min(1.0);
-                if *cur < 1.0 {
-                    moving = true;
-                }
-            }
-        }
-
-        // 7. Toast fade window
+        // 6. Toast fade window
         if let Some((_, at)) = &self.toast {
             let el = at.elapsed().as_secs_f32();
             if el < ANIM_IN || (el >= 3.85 && el < 4.0) {
@@ -528,6 +505,8 @@ impl UiState {
         let el = at.elapsed().as_secs_f32();
         if el >= 4.0 {
             0.0
+        } else if self.motion <= 0.0 {
+            1.0
         } else if el < ANIM_IN {
             ease_in_cubic((el + 0.008) / ANIM_IN)
         } else if el > 4.0 - ANIM_OUT {
@@ -702,10 +681,8 @@ impl UiState {
             files.iter().map(|f| (f.index, f.path.as_str(), f.len, 0, f.selected)),
             collapsed_dirs,
         );
-        let row_h = 26.0;
-        let visible_rows = tree_rows.len().min(8);
-        let max_s = ((tree_rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
-        *file_scroll = file_scroll.clamp(0.0, max_s);
+        // What's drawn next clamps it to what's left.
+        *file_scroll = file_scroll.max(0.0);
     }
 
     pub fn scroll_add_preview_by(&mut self, dy: f64) -> bool {
@@ -720,10 +697,7 @@ impl UiState {
         if tree_rows.is_empty() {
             return false;
         }
-        let row_h = 26.0;
-        let visible_rows = tree_rows.len().min(8);
-        let max_s = ((tree_rows.len() as f64 - visible_rows as f64) * row_h).max(0.0);
-        *file_scroll = (*file_scroll + dy).clamp(0.0, max_s);
+        *file_scroll = (*file_scroll + dy).clamp(0.0, self.add_scroll_max);
         true
     }
 
@@ -812,1164 +786,706 @@ impl UiState {
         cfg: &AppConfig,
         snap: &EngineSnapshot,
     ) {
+        let m = &theme.m;
+        set_smoothing(m.smoothing);
         self.hit_boxes.clear();
+        self.quiet = false;
+        // Nothing lights up below what's open.
+        self.still = self.modal.is_some() || self.context_menu.is_some() || self.main_menu_open;
 
-        // Background
-        cr.fill_rect(0.0, 0.0, w, h, theme.bg);
+        cr.fill_rect(0.0, 0.0, w, h, theme.chrome);
 
         let insp_ease = if self.inspector_closing {
             ease_out_quad(self.inspector_t)
         } else {
             ease_in_cubic(self.inspector_t)
         };
+        let top = header_h(theme);
         let show_status = !snap.torrents.is_empty() || cfg.alt_speed_enabled || self.active_toast().is_some();
-        let status_h = if show_status { STATUS_H } else { 0.0 };
-        let max_insp = INSPECTOR_H.min((h - HEADER_H - status_h - 120.0).max(0.0));
-        let inspector_h = max_insp * insp_ease as f64;
-        let list_y = HEADER_H;
-        let list_h = (h - HEADER_H - status_h - inspector_h).max(0.0);
+        let bottom = if show_status { h - status_h(theme) } else { h - PAD };
+        let room = (bottom - top).max(0.0);
+        // The details come up from below, with a gap to the list.
+        let details = inspector_h(theme).min((room - PAD - 120.0).max(0.0));
+        let taken = (details + PAD) * insp_ease as f64;
+        let list = Rect::new(PAD, top, (w - PAD * 2.0).max(0.0), (room - taken).max(0.0));
 
         self.draw_header(cr, w, theme, snap);
-        self.draw_list(cr, w, list_y, list_h, theme, snap);
-        if inspector_h > 2.0 {
+        self.draw_list(cr, list, theme, snap);
+        self.inspector_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+        if taken > PAD + 2.0 {
+            let r = Rect::new(PAD, list.y + list.h + PAD, list.w, taken - PAD);
+            self.inspector_rect = r;
             cr.save();
             cr.set_alpha(insp_ease);
-            self.draw_inspector(cr, w, list_y + list_h, inspector_h, theme, snap);
+            self.draw_inspector(cr, r, details, theme, snap);
             cr.restore();
         }
         if show_status {
             self.draw_status_bar(cr, w, h, theme, cfg, snap);
         }
 
-        if self.menu_t > 0.0
-            && let Some(menu) = self.context_menu.clone().or_else(|| self.closing_menu.clone())
-        {
-            let alpha = if self.context_menu.is_some() {
-                ease_in_cubic(self.menu_t)
-            } else {
-                ease_out_quad(self.menu_t)
-            };
-            cr.save();
-            cr.set_alpha(alpha);
-            self.draw_context_menu(cr, w, h, theme, snap, &menu, self.context_menu.is_some());
-            cr.restore();
-        }
-        if self.main_menu_t > 0.0 {
-            let alpha = if self.main_menu_open {
-                ease_in_cubic(self.main_menu_t)
-            } else {
-                ease_out_quad(self.main_menu_t)
-            };
-            let lift = (1.0 - alpha) as f64 * 4.0;
-            cr.save();
-            cr.set_alpha(alpha);
-            self.draw_main_menu(cr, w, lift, theme, cfg, snap, self.main_menu_open);
-            cr.restore();
-        }
+        self.draw_menus(cr, w, h, theme, cfg, snap);
+
         if self.modal_t > 0.0 {
             let is_active = self.modal.is_some();
-            let modal_opt = if is_active {
-                self.modal.take()
-            } else {
-                self.closing_modal.take()
-            };
+            let modal_opt = if is_active { self.modal.take() } else { self.closing_modal.take() };
             if let Some(modal) = modal_opt {
                 let alpha = if is_active {
                     ease_in_cubic(self.modal_t)
                 } else {
                     ease_out_quad(self.modal_t)
                 };
-                let lift = (1.0 - alpha) as f64 * 8.0;
+                (self.still, self.quiet) = (!is_active, !is_active);
                 cr.save();
                 cr.set_alpha(alpha);
-                self.draw_modal(cr, w, h, lift, theme, &modal, is_active);
+                self.draw_modal(cr, w, h, theme, &modal);
                 cr.restore();
+                self.quiet = false;
                 if is_active {
                     self.modal = Some(modal);
+                    if let Some(Modal::Add { file_scroll, .. }) = self.modal.as_mut() {
+                        *file_scroll = file_scroll.min(self.add_scroll_max);
+                    }
                 } else {
                     self.closing_modal = Some(modal);
                 }
             }
             if let Some(toast) = self.active_toast() {
-                let alpha = self.toast_alpha();
-                let (tw, _) = cr.measure_text(toast, &theme.font_family, 12.5, false);
-                let pill_w = (tw + 28.0).min(w - 40.0);
-                let pill_h = 34.0;
-                let px = (w - pill_w) * 0.5;
-                let py = h - pill_h - 22.0;
+                let (pad, high) = (12.0, m.line(m.small) + 14.0);
+                let wide = (cr.measure_text(toast, m.small, false).0 + pad * 2.0).min(w - 40.0);
+                let r = Rect::new((w - wide) * 0.5, h - high - 22.0, wide, high);
                 cr.save();
-                cr.set_alpha(alpha);
-                cr.fill_rounded_rect(px, py, pill_w, pill_h, 9.0, theme.surface);
-                cr.stroke_rounded_rect(px + 0.5, py + 0.5, pill_w - 1.0, pill_h - 1.0, 9.0, 1.0, theme.border);
-                cr.draw_text_vcentered(
-                    toast,
-                    px + 14.0,
-                    py + pill_h * 0.5,
-                    &theme.font_family,
-                    12.5,
-                    theme.text,
-                    false,
-                    Some(pill_w - 28.0),
-                );
+                cr.set_alpha(self.toast_alpha());
+                draw_floating(cr, r, m.item, 20.0, theme);
+                cr.draw_text_vcentered(toast, r.x + pad, r.y + r.h * 0.5, m.small, theme.text, false, Some(r.w - pad * 2.0));
                 cr.restore();
             }
         }
     }
 
+    /// The menu that's open, and the last one on its way out. That one is only a picture: it takes no clicks, and it's
+    /// shrunk as a whole, so that its words don't jitter.
+    fn draw_menus(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, cfg: &AppConfig, snap: &EngineSnapshot) {
+        let open = match &self.context_menu {
+            Some(c) => Some(OpenMenu::Context(c.clone())),
+            None => self.main_menu_open.then_some(OpenMenu::Main),
+        };
+        if self.shown_menu != open {
+            self.leaving = None;
+            if let Some(old) = self.shown_menu.take()
+                && self.motion > 0.0
+                && let Some(layout) = self.lay_menu(cr, w, h, theme, cfg, snap, &old)
+            {
+                const SHADOW: f64 = MENU_SHADOW * 1.25 + 2.0;
+                let r = layout.rect;
+                (self.quiet, self.still) = (true, false);
+                let picture = cr.layer(r.x - SHADOW, r.y - SHADOW, r.w + SHADOW * 2.0, r.h + SHADOW * 2.0, |cr| {
+                    self.draw_menu(cr, theme, &layout);
+                });
+                self.quiet = false;
+                self.leaving = picture.map(|picture| Leaving { picture, at: layout.at, t: 0.0 });
+                self.animating |= self.leaving.is_some();
+            }
+            self.shown_menu = open.clone();
+        }
+        if let Some(l) = &self.leaving {
+            // Quickly at first.
+            let far = 1.0 - (1.0 - l.t.min(1.0)).powi(2);
+            cr.draw_layer(&l.picture, l.at, 1.0 - (1.0 - MENU_LEAVES_AT) * far, 1.0 - far);
+        }
+        if let Some(menu) = open
+            && let Some(layout) = self.lay_menu(cr, w, h, theme, cfg, snap, &menu)
+        {
+            self.still = self.modal.is_some();
+            self.draw_menu(cr, theme, &layout);
+        }
+    }
+
     fn push_hit(&mut self, rect: Rect, action: HitAction, cursor: CursorShape) {
-        self.hit_boxes.push(HitBox { rect, action, cursor });
+        if !self.quiet {
+            self.hit_boxes.push(HitBox { rect, action, cursor });
+        }
+    }
+
+    /// Whether the pointer lights this up.
+    fn hot(&self, r: Rect) -> bool {
+        !self.still && r.contains(self.mouse_x, self.mouse_y)
+    }
+
+    /// A button that's only a symbol.
+    fn icon_button(&mut self, cr: &Context, r: Rect, radius: f64, icon: Icon, color: Rgba, ground: Option<Rgba>, action: HitAction, theme: &Theme) {
+        if let Some(c) = ground.or(self.hot(r).then_some(theme.hover)) {
+            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, c);
+        }
+        icons::draw(cr, icon, r.x + r.w * 0.5, r.y + r.h * 0.5, 16.0, color);
+        self.push_hit(r, action, CursorShape::Pointer);
     }
 
     fn draw_header(&mut self, cr: &Context, w: f64, theme: &Theme, snap: &EngineSnapshot) {
-        cr.fill_rect(0.0, 0.0, w, HEADER_H, theme.header_bg);
-        cr.fill_rect(0.0, HEADER_H - 1.0, w, 1.0, theme.border_subtle);
+        let m = &theme.m;
+        let mid = header_h(theme) * 0.5;
+        let (field_h, small_h) = (m.high(38.0), m.high(34.0));
 
-        let btn_y = 9.0;
-        let btn_h = 32.0;
-
-        // Quiet neutral "+ 添加" button
-        let add_rect = Rect::new(14.0, btn_y, 76.0, btn_h);
-        let add_hover = add_rect.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
-        cr.fill_rounded_rect(
-            add_rect.x,
-            add_rect.y,
-            add_rect.w,
-            add_rect.h,
-            7.0,
-            if add_hover { theme.hover } else { theme.card },
-        );
-        cr.stroke_rounded_rect(
-            add_rect.x + 0.5,
-            add_rect.y + 0.5,
-            add_rect.w - 1.0,
-            add_rect.h - 1.0,
-            7.0,
-            1.0,
-            theme.border_subtle,
-        );
-        cr.draw_text_centered(
-            "+ 添加",
-            add_rect.x + add_rect.w * 0.5,
-            add_rect.y + add_rect.h * 0.5,
-            &theme.font_family,
-            13.5,
-            theme.text,
-            true,
-        );
-        self.push_hit(add_rect, HitAction::OpenAdd, CursorShape::Pointer);
-
-        // Right-aligned utility icons: Hamburger menu always, Inspector ONLY when a task is selected
-        let menu_r = Rect::new(w - 44.0, btn_y, 32.0, btn_h);
-        let mut right_edge = menu_r.x;
-        {
-            let hovered = menu_r.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
-            if hovered || self.main_menu_open {
-                cr.fill_rounded_rect(menu_r.x, menu_r.y, menu_r.w, menu_r.h, 7.0, theme.hover);
-            }
-            let col = if self.main_menu_open { theme.text } else { theme.text_dim };
-            draw_menu_icon(cr, menu_r.x + 16.0, menu_r.y + 16.0, 6.5, col);
-            self.push_hit(menu_r, HitAction::ToggleMainMenu, CursorShape::Pointer);
+        let label = "添加";
+        let add = Rect::new(PAD, mid - field_h * 0.5, 12.0 + 16.0 + 8.0 + cr.measure_text(label, m.size, false).0 + 14.0, field_h);
+        cr.fill_rounded_rect(add.x, add.y, add.w, add.h, m.field, theme.field);
+        if self.hot(add) {
+            cr.fill_rounded_rect(add.x, add.y, add.w, add.h, m.field, theme.hover);
         }
+        icons::draw(cr, Icon::Add, add.x + 20.0, mid, 16.0, theme.text);
+        cr.draw_text_vcentered(label, add.x + 36.0, mid, m.size, theme.text, false, None);
+        self.push_hit(add, HitAction::OpenAdd, CursorShape::Pointer);
+
+        let button = |right: f64| Rect::new(right - small_h, mid - small_h * 0.5, small_h, small_h);
+        let menu = button(w - PAD);
+        let lit = self.main_menu_open.then_some(theme.hover);
+        self.icon_button(cr, menu, m.item, Icon::Menu, theme.text, lit, HitAction::ToggleMainMenu, theme);
+        self.main_menu_at = menu;
+        let mut right = menu.x;
         if self.selected_id.is_some() {
-            let info_r = Rect::new(menu_r.x - 36.0, btn_y, 32.0, btn_h);
-            right_edge = info_r.x;
-            let active = self.inspector_open;
-            let hovered = info_r.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
-            if active || hovered {
-                cr.fill_rounded_rect(info_r.x, info_r.y, info_r.w, info_r.h, 7.0, theme.hover);
-            }
-            let col = if active { theme.text } else { theme.text_dim };
-            draw_info_icon(cr, info_r.x + 16.0, info_r.y + 16.0, 6.5, col);
-            self.push_hit(info_r, HitAction::ToggleInspector, CursorShape::Pointer);
+            let r = button(right - 2.0);
+            let lit = self.inspector_open.then_some(theme.selected);
+            self.icon_button(cr, r, m.item, Icon::Info, theme.text, lit, HitAction::ToggleInspector, theme);
+            right = r.x;
         }
 
-        // Search box: only shown when tasks exist or actively focused
-        let show_search = !snap.torrents.is_empty() || self.search_focused || !self.search.value.is_empty();
-        if show_search {
-            let search_w = (w * 0.22).clamp(130.0, 200.0);
-            let search_rect = Rect::new(right_edge - search_w - 10.0, btn_y, search_w, btn_h);
-            right_edge = search_rect.x;
-            cr.fill_rounded_rect(
-                search_rect.x,
-                search_rect.y,
-                search_rect.w,
-                search_rect.h,
-                7.0,
-                theme.input_bg,
+        // Only where there's something to find.
+        if !snap.torrents.is_empty() || self.search_focused || !self.search.value.is_empty() {
+            let wide = (w * 0.24).clamp(150.0, 240.0);
+            let r = Rect::new(right - 8.0 - wide, mid - field_h * 0.5, wide, field_h);
+            right = r.x;
+            let filled = !self.search.display_text().is_empty();
+            self.push_hit(r, HitAction::FocusSearch, CursorShape::Text);
+            draw_field(
+                cr,
+                r,
+                m.field,
+                &self.search,
+                self.search_focused && self.modal.is_none(),
+                &FieldLook { hint: "搜索", icon: Some(Icon::Search), keep: if filled { 26.0 } else { 0.0 }, after: "" },
+                theme,
             );
-            let border_col = if self.search_focused {
-                theme.accent
-            } else {
-                theme.border_subtle
-            };
-            cr.stroke_rounded_rect(
-                search_rect.x + 0.5,
-                search_rect.y + 0.5,
-                search_rect.w - 1.0,
-                search_rect.h - 1.0,
-                7.0,
-                1.0,
-                border_col,
-            );
-            let search_disp = self.search.display_text();
-            if search_disp.is_empty() {
-                if !self.search_focused {
-                    cr.draw_text_vcentered(
-                        "搜索  /",
-                        search_rect.x + 10.0,
-                        search_rect.y + search_rect.h * 0.5,
-                        &theme.font_family,
-                        13.0,
-                        theme.text_muted,
-                        false,
-                        Some(search_rect.w - 20.0),
-                    );
-                }
-            } else {
-                if self.search_focused && self.search.selected_all {
-                    let (tw, _) = cr.measure_text(&search_disp, &theme.font_family, 13.0, false);
-                    let sel_w = tw.min(search_rect.w - 36.0);
-                    cr.fill_rounded_rect(
-                        search_rect.x + 8.0,
-                        search_rect.y + 6.0,
-                        sel_w + 4.0,
-                        search_rect.h - 12.0,
-                        3.0,
-                        theme.accent.with_alpha(72),
-                    );
-                }
-                cr.draw_text_vcentered(
-                    &search_disp,
-                    search_rect.x + 10.0,
-                    search_rect.y + search_rect.h * 0.5,
-                    &theme.font_family,
-                    13.0,
-                    theme.text,
-                    false,
-                    Some(search_rect.w - 32.0),
-                );
-                let clr = Rect::new(search_rect.x + search_rect.w - 24.0, search_rect.y + 4.0, 20.0, 24.0);
-                cr.draw_text_centered(
-                    "×",
-                    clr.x + 10.0,
-                    clr.y + 12.0,
-                    &theme.font_family,
-                    14.0,
-                    theme.text_dim,
-                    false,
-                );
-                self.push_hit(clr, HitAction::ClearSearch, CursorShape::Pointer);
+            if filled {
+                let clear = Rect::new(r.x + r.w - 32.0, mid - 13.0, 26.0, 26.0);
+                self.icon_button(cr, clear, m.nested(m.field, 6.0), Icon::Close, theme.dim, None, HitAction::ClearSearch, theme);
             }
-            if self.search_focused && !self.search.selected_all {
-                let (tw, _) = if search_disp.is_empty() {
-                    (0.0, 0.0)
-                } else {
-                    cr.measure_text(&search_disp, &theme.font_family, 13.0, false)
-                };
-                let max_cx = search_rect.x + search_rect.w - 28.0;
-                let cx = (search_rect.x + 10.0 + tw + 1.0).min(max_cx);
-                cr.fill_rect(cx, search_rect.y + (search_rect.h - 15.0) * 0.5, 1.5, 15.0, theme.accent);
-            }
-            self.push_hit(search_rect, HitAction::FocusSearch, CursorShape::Text);
         }
 
-        // Filter tabs: only shown when tasks span 2+ distinct states (hide useless tabs!)
-        let active_categories: Vec<FilterTab> = [FilterTab::Downloading, FilterTab::Seeding, FilterTab::Paused]
+        // Only when there are tasks of more than one kind.
+        let kinds: Vec<FilterTab> = [FilterTab::Downloading, FilterTab::Seeding, FilterTab::Paused]
             .into_iter()
             .filter(|tab| snap.torrents.iter().any(|t| tab.matches(t)))
             .collect();
-        if active_categories.len() >= 2 {
-            let mut px = add_rect.x + add_rect.w + 14.0;
-            let max_px = right_edge - 12.0;
-            for tab in std::iter::once(FilterTab::All).chain(active_categories) {
-                let label = tab.label();
-                let (tw, _) = cr.measure_text(label, &theme.font_family, 13.5, self.filter == tab);
-                let pill_w = tw + 20.0;
-                if px + pill_w > max_px {
+        if kinds.len() >= 2 {
+            let mut x = add.x + add.w + 8.0;
+            for tab in std::iter::once(FilterTab::All).chain(kinds) {
+                let wide = cr.measure_text(tab.label(), m.size, false).0 + 24.0;
+                if x + wide > right - 8.0 {
                     break;
                 }
-                let r = Rect::new(px, btn_y + 1.0, pill_w, btn_h - 2.0);
-                let selected = self.filter == tab;
-                let hovered = r.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
-                if selected {
-                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, theme.hover);
-                } else if hovered {
-                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, theme.hover.with_alpha(120));
+                let r = Rect::new(x, mid - small_h * 0.5, wide, small_h);
+                let here = self.filter == tab;
+                if here || self.hot(r) {
+                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, m.item, if here { theme.selected } else { theme.hover });
                 }
-                cr.draw_text_centered(
-                    label,
-                    r.x + r.w * 0.5,
-                    r.y + r.h * 0.5,
-                    &theme.font_family,
-                    13.5,
-                    if selected { theme.text } else { theme.text_muted },
-                    selected,
-                );
+                cr.draw_text_centered(tab.label(), r.x + r.w * 0.5, mid, m.size, if here { theme.text } else { theme.dim }, false);
                 self.push_hit(r, HitAction::SetFilter(tab), CursorShape::Pointer);
-                px += pill_w + 4.0;
+                x += wide + 4.0;
             }
         }
     }
 
-    fn draw_list(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        list_y: f64,
-        list_h: f64,
-        theme: &Theme,
-        snap: &EngineSnapshot,
-    ) {
+    fn draw_list(&mut self, cr: &Context, card: Rect, theme: &Theme, snap: &EngineSnapshot) {
+        let m = &theme.m;
+        draw_card(cr, card, theme);
+
         let items = self.filtered_torrents(snap);
-        let content_h = if items.is_empty() {
-            0.0
-        } else {
-            LIST_PAD_Y * 2.0 + items.len() as f64 * (ROW_H + ROW_GAP) - ROW_GAP
-        };
-        let max_scroll = (content_h - list_h).max(0.0);
+        // What's lit in a row keeps its distance from the card's corners, also while it scrolls.
+        let area = Rect::new(card.x + LIST_PAD, card.y + LIST_PAD, card.w - LIST_PAD * 2.0, (card.h - LIST_PAD * 2.0).max(0.0));
+        let row_h = row_h(theme);
+        let content_h = (items.len() as f64 * (row_h + ROW_GAP) - ROW_GAP).max(0.0);
+        let max_scroll = (content_h - area.h).max(0.0);
         self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
 
         cr.save();
-        cr.clip_rect(0.0, list_y, w, list_h);
+        cr.clip_rect(area.x, area.y, area.w, area.h);
 
         if items.is_empty() {
-            let cx = w * 0.5;
-            let cy = list_y + list_h * 0.46;
-            // Minimalist vector torrent emblem
-            cr.fill_rounded_rect(cx - 26.0, cy - 56.0, 52.0, 52.0, 14.0, theme.card);
-            draw_down_arrow(cr, cx, cy - 30.0, 12.0, theme.text_dim);
-
-            let title = if snap.torrents.is_empty() {
-                "暂无下载任务"
+            let (cx, cy) = (card.x + card.w * 0.5, card.y + card.h * 0.46);
+            let (title, sub) = if snap.torrents.is_empty() {
+                ("暂无下载任务", "拖入种子文件，或粘贴磁力链接")
             } else {
-                "没有匹配当前筛选条件的任务"
+                ("没有匹配的任务", "")
             };
-            let sub = if snap.torrents.is_empty() {
-                "拖入 .torrent 文件、按 Ctrl+V 粘贴磁力链接，或点击左上角「+ 添加」"
-            } else {
-                "切换上方筛选标签或清空搜索框查看全部任务"
-            };
-            cr.draw_text_centered(title, cx, cy + 18.0, &theme.font_family, 16.0, theme.text, true);
-            cr.draw_text_centered(sub, cx, cy + 44.0, &theme.font_family, 13.5, theme.text_muted, false);
+            icons::draw(cr, if snap.torrents.is_empty() { Icon::Down } else { Icon::Search }, cx, cy - 34.0, 40.0, theme.off);
+            cr.draw_text_centered(title, cx, cy + 10.0, m.size, theme.text, false);
+            cr.draw_text_centered(sub, cx, cy + 10.0 + m.line(m.size) + 4.0, m.small, theme.dim, false);
             cr.restore();
             return;
         }
 
-        let card_w = (w - LIST_PAD_X * 2.0).max(200.0);
+        let (line, small_line) = (m.line(m.size), m.line(m.small));
         for (idx, t) in items.iter().enumerate() {
-            let y = list_y + LIST_PAD_Y + idx as f64 * (ROW_H + ROW_GAP) - self.scroll_y;
-            if y + ROW_H < list_y || y > list_y + list_h {
+            let y = area.y + idx as f64 * (row_h + ROW_GAP) - self.scroll_y;
+            if y + row_h < area.y || y > area.y + area.h {
                 continue;
             }
-            let card = Rect::new(LIST_PAD_X, y, card_w, ROW_H);
+            let row = Rect::new(area.x, y, area.w, row_h);
             let selected = self.selected_id == Some(t.id);
-            let hovered = card.contains(self.mouse_x, self.mouse_y)
-                && self.modal.is_none()
-                && self.context_menu.is_none();
-
-            if selected {
-                cr.fill_rect(card.x, card.y, card.w, card.h, theme.card_hover);
-                cr.fill_rect(card.x, card.y + 10.0, 2.5, card.h - 20.0, theme.accent);
-            } else if hovered {
-                cr.fill_rect(card.x, card.y, card.w, card.h, theme.card);
+            let in_sight = area.contains(self.mouse_x, self.mouse_y);
+            let hovered = in_sight && self.hot(row);
+            if selected || hovered {
+                cr.fill_rounded_rect(row.x, row.y, row.w, row.h, m.item, if selected { theme.selected } else { theme.hover });
             }
-            cr.fill_rect(
-                card.x + 18.0,
-                card.y + card.h - 1.0,
-                (card.w - 36.0).max(0.0),
-                1.0,
-                theme.border_subtle,
-            );
 
-            let (status_color, status_label) = match t.phase {
+            let (color, status) = match t.phase {
                 TorrentPhase::Downloading => (theme.accent, "下载中"),
                 TorrentPhase::Initializing => (theme.warning, "连接中"),
                 TorrentPhase::Seeding => (theme.success, "做种中"),
-                TorrentPhase::Paused => (theme.text_muted, "已暂停"),
+                TorrentPhase::Paused => (theme.off, "已暂停"),
                 TorrentPhase::Error => (theme.danger, "错误"),
             };
 
-            let pad_x = 18.0;
+            let button = m.high(34.0);
             let show_actions = hovered || selected;
-            let right_reserve = if show_actions { 108.0 } else { 72.0 };
-            let content_x = card.x + pad_x;
-            let content_w = (card.w - pad_x * 2.0 - right_reserve).max(80.0);
-
-            // Minimal status dot next to title
-            cr.fill_rounded_rect(content_x, card.y + 16.0, 7.0, 7.0, 3.5, status_color);
-
-            // Title
-            cr.draw_text(
-                &t.name,
-                content_x + 14.0,
-                card.y + 8.0,
-                &theme.font_family,
-                14.5,
-                theme.text,
-                true,
-                Some((content_w - 14.0).max(60.0)),
-            );
-
-            // Slim progress bar
-            let bar_y = card.y + 36.0;
-            let bar_h = 4.0;
-            let bar_w = (card.w - pad_x * 2.0 - if show_actions { 108.0 } else { 0.0 }).max(80.0);
-            cr.fill_rounded_rect(content_x, bar_y, bar_w, bar_h, 2.0, theme.progress_track);
-            let ratio = t.progress_ratio();
-            let vis_ratio = self.visual_progress.get(&t.id).copied().unwrap_or(ratio);
-            if vis_ratio > 0.001 {
-                let fill_w = (bar_w * vis_ratio).max(4.0);
-                let bar_col = match t.phase {
-                    TorrentPhase::Seeding => theme.success,
-                    TorrentPhase::Paused => theme.text_muted,
-                    TorrentPhase::Error => theme.danger,
-                    _ => theme.accent,
-                };
-                cr.fill_rounded_rect(content_x, bar_y, fill_w, bar_h, 2.0, bar_col);
-            }
-
-            // Metadata line
-            let meta = if let Some(err) = &t.error {
-                format!("{status_label} · {err}")
-            } else {
-                let pct = ratio * 100.0;
-                let size_str = if t.total_bytes > 0 {
-                    format!(
-                        "{} / {}",
-                        format_bytes(t.progress_bytes),
-                        format_bytes(t.total_bytes)
-                    )
-                } else {
-                    "获取元数据…".to_string()
-                };
-                match t.phase {
-                    TorrentPhase::Downloading => format!(
-                        "{size_str} ({pct:.1}%)  ·  ↓ {}  ·  剩余 {}  ·  {} 节点",
-                        format_speed(t.down_bps),
-                        format_eta(t.eta_secs),
-                        t.live_peers
-                    ),
-                    TorrentPhase::Seeding => format!(
-                        "{size_str}  ·  ↑ {}  ·  分享率 {:.2}",
-                        format_speed(t.up_bps),
-                        t.share_ratio(),
-                    ),
-                    _ => format!("{status_label}  ·  {size_str}"),
-                }
-            };
-            let meta_col = if t.phase == TorrentPhase::Error {
-                theme.danger
-            } else {
-                theme.text_muted
-            };
-            cr.draw_text(
-                &meta,
-                content_x,
-                card.y + 44.0,
-                &theme.font_family,
-                12.5,
-                meta_col,
-                false,
-                Some(bar_w),
-            );
-
-            // Row click hit box (registered before action buttons so buttons take priority)
-            self.push_hit(card, HitAction::SelectTorrent(t.id), CursorShape::Pointer);
-
+            let x = row.x + 12.0;
+            let mut right = row.x + row.w - 12.0;
             if show_actions {
-                let btn_y = card.y + (card.h - 28.0) * 0.5;
-                let bx = card.x + card.w - 110.0;
-                let is_paused = t.phase == TorrentPhase::Paused;
-                let row_btns = [
-                    (bx, if is_paused { 0u8 } else { 1u8 }, HitAction::ToggleTorrentPause(t.id), false),
-                    (bx + 32.0, 2u8, HitAction::OpenTorrentFolder(t.id), false),
-                    (bx + 64.0, 3u8, HitAction::PromptDeleteTorrent(t.id), true),
-                ];
-                for (rx, kind, act, danger) in row_btns {
-                    let br = Rect::new(rx, btn_y, 28.0, 28.0);
-                    let bh = br.contains(self.mouse_x, self.mouse_y)
-                        && self.modal.is_none()
-                        && self.context_menu.is_none();
-                    if bh {
-                        cr.fill_rounded_rect(
-                            br.x,
-                            br.y,
-                            br.w,
-                            br.h,
-                            6.0,
-                            if danger { theme.danger.with_alpha(40) } else { theme.hover },
-                        );
-                    }
-                    let col = if bh && danger {
-                        theme.danger
-                    } else {
-                        theme.text_dim
-                    };
-                    let (cx, cy) = (br.x + br.w * 0.5, br.y + br.h * 0.5);
-                    match kind {
-                        0 => draw_play_icon(cr, cx, cy, 5.0, col),
-                        1 => draw_pause_icon(cr, cx, cy, 5.0, col),
-                        2 => draw_folder_icon(cr, cx, cy, 6.5, col),
-                        _ => draw_close_icon(cr, cx, cy, 4.5, col),
-                    }
-                    self.push_hit(br, act, CursorShape::Pointer);
-                }
+                right -= button * 3.0 + 4.0 + 8.0;
+            }
+
+            let title_y = row.y + ROW_PAD + line * 0.5;
+            let ratio = t.progress_ratio();
+            let state = if t.total_bytes > 0 { format!("{:.0}%", ratio * 100.0) } else { status.to_string() };
+            let state_w = cr.measure_text(&state, m.small, false).0;
+            cr.draw_text_vcentered(&state, right - state_w, title_y, m.small, theme.dim, false, None);
+            cr.fill_rounded_rect(x, title_y - 3.5, 7.0, 7.0, 3.5, color);
+            cr.draw_text_vcentered(&t.name, x + 16.0, title_y, m.size, theme.text, false, Some((right - state_w - 12.0 - x - 16.0).max(40.0)));
+
+            let bar_y = row.y + ROW_PAD + line + 7.0;
+            let bar_w = (right - x).max(40.0);
+            cr.fill_rounded_rect(x, bar_y, bar_w, BAR_H, BAR_H * 0.5, theme.field);
+            let shown = self.visual_progress.get(&t.id).copied().unwrap_or(ratio);
+            if shown > 0.001 {
+                let bar = if t.phase == TorrentPhase::Initializing { theme.accent } else { color };
+                cr.fill_rounded_rect(x, bar_y, (bar_w * shown).max(BAR_H), BAR_H, BAR_H * 0.5, bar);
+            }
+
+            let size = if t.total_bytes > 0 {
+                format!("{} / {}", format_bytes(t.progress_bytes), format_bytes(t.total_bytes))
             } else {
-                let right_lbl = if t.total_bytes > 0 {
-                    format!("{:.0}%", ratio * 100.0)
-                } else {
-                    status_label.to_string()
-                };
-                let (rw, _) = cr.measure_text(&right_lbl, &theme.font_family, 13.0, false);
-                cr.draw_text(
-                    &right_lbl,
-                    card.x + card.w - pad_x - rw,
-                    card.y + 10.0,
-                    &theme.font_family,
-                    13.0,
-                    theme.text_muted,
-                    false,
-                    None,
-                );
+                "获取元数据…".to_string()
+            };
+            let about = match (&t.error, t.phase) {
+                (Some(err), _) => format!("{status} · {err}"),
+                (_, TorrentPhase::Downloading) => {
+                    format!("{size}  ·  ↓ {}  ·  剩余 {}  ·  {} 节点", format_speed(t.down_bps), format_eta(t.eta_secs), t.live_peers)
+                }
+                (_, TorrentPhase::Seeding) => format!("{size}  ·  ↑ {}  ·  分享率 {:.2}", format_speed(t.up_bps), t.share_ratio()),
+                _ => format!("{status}  ·  {size}"),
+            };
+            let about_color = if t.phase == TorrentPhase::Error { theme.danger } else { theme.dim };
+            cr.draw_text_vcentered(&about, x, bar_y + BAR_H + 7.0 + small_line * 0.5, m.small, about_color, false, Some(bar_w));
+
+            // Before its buttons, which go first where they are.
+            if let Some(r) = row.within(area) {
+                self.push_hit(r, HitAction::SelectTorrent(t.id), CursorShape::Pointer);
+            }
+            if show_actions {
+                let mut r = Rect::new(right + 8.0, row.y + (row_h - button) * 0.5, button, button);
+                let paused = t.phase == TorrentPhase::Paused;
+                for (icon, action) in [
+                    (if paused { Icon::Play } else { Icon::Pause }, HitAction::ToggleTorrentPause(t.id)),
+                    (Icon::Folder, HitAction::OpenTorrentFolder(t.id)),
+                    (Icon::Trash, HitAction::PromptDeleteTorrent(t.id)),
+                ] {
+                    let hot = in_sight && self.hot(r);
+                    if hot {
+                        cr.fill_rounded_rect(r.x, r.y, r.w, r.h, m.item, theme.hover);
+                    }
+                    let red = hot && icon == Icon::Trash;
+                    icons::draw(cr, icon, r.x + r.w * 0.5, r.y + r.h * 0.5, 16.0, if red { theme.danger } else { theme.text });
+                    if let Some(r) = r.within(area) {
+                        self.push_hit(r, action, CursorShape::Pointer);
+                    }
+                    r.x += button + 2.0;
+                }
             }
         }
 
-        // Auto-hiding overlay scrollbar thumb (bowu Bar behavior: 1s rest, fade in/out)
-        if max_scroll > 0.0 && self.scrollbar_t > 0.01 {
-            let thumb_h = ((list_h / content_h) * list_h).clamp(28.0, list_h - 8.0);
-            let thumb_y = list_y + (self.scroll_y / max_scroll) * (list_h - thumb_h);
-            let bar_alpha = (110.0 * ease_in_cubic(self.scrollbar_t)).round() as u8;
-            cr.fill_rounded_rect(w - 7.0, thumb_y, 4.0, thumb_h, 2.0, theme.text_muted.with_alpha(bar_alpha));
+        if self.scrollbar_t > 0.01 {
+            draw_scrollbar(cr, area, self.scroll_y, content_h, 0.22 * ease_in_cubic(self.scrollbar_t), theme);
         }
-
         cr.restore();
     }
 
-    fn draw_inspector(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        y: f64,
-        h: f64,
-        theme: &Theme,
-        snap: &EngineSnapshot,
-    ) {
+    /// `full` is how high it is once it's all there.
+    fn draw_inspector(&mut self, cr: &Context, card: Rect, full: f64, theme: &Theme, snap: &EngineSnapshot) {
         let Some(tid) = self.selected_id.or(self.last_inspected_id) else { return };
         let Some(t) = snap.torrents.iter().find(|x| x.id == tid) else { return };
-
-        cr.fill_rect(0.0, y, w, h, theme.surface);
-        cr.fill_rect(0.0, y, w, 1.0, theme.border);
-
-        // Inspector tab bar
-        let tab_h = 34.0;
-        let tabs = [
-            (InspectorTab::Overview, "概览".to_string()),
-            (InspectorTab::Files, format!("文件 ({})", t.files.len())),
-            (InspectorTab::Trackers, format!("Tracker ({})", t.trackers.len())),
-        ];
-        let mut tx = 16.0;
-        for (tab, label) in tabs {
-            let (tw, _) = cr.measure_text(&label, &theme.font_family, 13.0, self.inspector_tab == tab);
-            let r = Rect::new(tx, y + 4.0, tw + 18.0, 26.0);
-            let active = self.inspector_tab == tab;
-            if active {
-                cr.fill_rect(r.x + 6.0, y + tab_h - 2.0, r.w - 12.0, 2.0, theme.text_dim);
-            }
-            cr.draw_text_centered(
-                &label,
-                r.x + r.w * 0.5,
-                r.y + r.h * 0.5,
-                &theme.font_family,
-                13.0,
-                if active { theme.text } else { theme.text_muted },
-                active,
-            );
-            self.push_hit(r, HitAction::SetInspectorTab(tab), CursorShape::Pointer);
-            tx += r.w + 6.0;
-        }
-
-        // Close inspector button
-        let close_r = Rect::new(w - 34.0, y + 5.0, 24.0, 24.0);
-        cr.draw_text_centered("×", close_r.x + 12.0, close_r.y + 12.0, &theme.font_family, 15.0, theme.text_dim, false);
-        self.push_hit(close_r, HitAction::ToggleInspector, CursorShape::Pointer);
-
-        if self.inspector_tab == InspectorTab::Files && t.files.len() > 1 && t.files.iter().any(|f| !f.selected) {
-            let sel_all_r = Rect::new(close_r.x - 58.0, y + 6.0, 48.0, 22.0);
-            if sel_all_r.contains(self.mouse_x, self.mouse_y) && self.modal.is_none() {
-                cr.fill_rounded_rect(sel_all_r.x, sel_all_r.y, sel_all_r.w, sel_all_r.h, 5.0, theme.hover);
-            }
-            cr.draw_text_centered(
-                "全选",
-                sel_all_r.x + sel_all_r.w * 0.5,
-                sel_all_r.y + sel_all_r.h * 0.5,
-                &theme.font_family,
-                12.0,
-                theme.accent,
-                false,
-            );
-            self.push_hit(sel_all_r, HitAction::SelectAllTorrentFiles(t.id), CursorShape::Pointer);
-        }
-
-        cr.fill_rect(0.0, y + tab_h, w, 1.0, theme.border_subtle);
-
-        let body_y = y + tab_h + 6.0;
-        let body_h = (h - tab_h - 10.0).max(0.0);
-
+        let m = &theme.m;
+        draw_card(cr, card, theme);
         cr.save();
-        cr.clip_rect(0.0, body_y, w, body_h);
+        cr.clip_rect(card.x, card.y, card.w, card.h);
+
+        let tab_h = m.high(30.0);
+        let inside = m.nested(m.card, 6.0);
+        let mut x = card.x + 6.0;
+        for (tab, label) in [
+            (InspectorTab::Overview, "概览".to_string()),
+            (InspectorTab::Files, format!("文件 {}", t.files.len())),
+            (InspectorTab::Trackers, format!("Tracker {}", t.trackers.len())),
+        ] {
+            let r = Rect::new(x, card.y + 6.0, cr.measure_text(&label, m.size, false).0 + 22.0, tab_h);
+            let here = self.inspector_tab == tab;
+            if here || self.hot(r) {
+                cr.fill_rounded_rect(r.x, r.y, r.w, r.h, inside, if here { theme.selected } else { theme.hover });
+            }
+            cr.draw_text_centered(&label, r.x + r.w * 0.5, r.y + r.h * 0.5, m.size, if here { theme.text } else { theme.dim }, false);
+            self.push_hit(r, HitAction::SetInspectorTab(tab), CursorShape::Pointer);
+            x += r.w + 4.0;
+        }
+        let close = Rect::new(card.x + card.w - 6.0 - tab_h, card.y + 6.0, tab_h, tab_h);
+        self.icon_button(cr, close, inside, Icon::Close, theme.dim, None, HitAction::ToggleInspector, theme);
+        if self.inspector_tab == InspectorTab::Files && t.files.len() > 1 && t.files.iter().any(|f| !f.selected) {
+            self.text_button(cr, close.x - 4.0, card.y + 6.0, tab_h, "全选", HitAction::SelectAllTorrentFiles(t.id), theme);
+        }
+
+        let top = card.y + 6.0 + tab_h + 4.0;
+        let body = Rect::new(card.x + LIST_PAD, top, card.w - LIST_PAD * 2.0, (card.y + full - LIST_PAD - top).max(0.0));
+        cr.clip_rect(body.x, body.y, body.w, body.h);
 
         match self.inspector_tab {
             InspectorTab::Overview => {
-                let left_w = (w * 0.62).max(260.0);
-                let rows = [
+                let x = card.x + 17.0;
+                let left_w = (card.w * 0.62).max(260.0);
+                let row_h = (m.line(m.size) + 7.0).min(body.h / 4.0);
+                let label_w = cr.measure_text("保存位置", m.size, false).0 + 16.0;
+                for (i, (k, v)) in [
                     ("保存位置", t.output_folder.to_string_lossy().into_owned()),
                     ("特征码", t.info_hash.clone()),
                     (
                         "传输统计",
-                        format!(
-                            "已下载 {}  ·  已上传 {}  ·  分享率 {:.2}",
-                            format_bytes(t.progress_bytes),
-                            format_bytes(t.uploaded_bytes),
-                            t.share_ratio()
-                        ),
+                        format!("已下载 {} · 已上传 {} · 分享率 {:.2}", format_bytes(t.progress_bytes), format_bytes(t.uploaded_bytes), t.share_ratio()),
                     ),
-                    (
-                        "节点",
-                        format!("活跃 {} / 已发现 {}", t.live_peers, t.seen_peers),
-                    ),
-                ];
-                for (i, (k, v)) in rows.iter().enumerate() {
-                    let ry = body_y + 6.0 + i as f64 * 28.0;
-                    cr.draw_text(k, 18.0, ry, &theme.font_family, 13.0, theme.text_muted, false, Some(76.0));
-                    cr.draw_text(
-                        v,
-                        98.0,
-                        ry,
-                        &theme.font_family,
-                        13.0,
-                        theme.text,
-                        false,
-                        Some((left_w - 112.0).max(100.0)),
-                    );
+                    ("节点", format!("活跃 {} / 已发现 {}", t.live_peers, t.seen_peers)),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let cy = body.y + (i as f64 + 0.5) * row_h;
+                    cr.draw_text_vcentered(k, x, cy, m.size, theme.dim, false, None);
+                    cr.draw_text_vcentered(v, x + label_w, cy, m.size, theme.text, false, Some((left_w - label_w - 24.0).max(60.0)));
                 }
 
-                // Speed sparkline on right
-                let gx = left_w + 8.0;
-                let gw = (w - gx - 16.0).max(80.0);
-                let gh = (body_h - 16.0).clamp(60.0, 120.0);
-                let gy = body_y + 6.0;
-                cr.fill_rounded_rect(gx, gy, gw, gh, 8.0, theme.card);
-                cr.stroke_rounded_rect(gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 8.0, 1.0, theme.border_subtle);
-                cr.draw_text("下载速度", gx + 10.0, gy + 8.0, &theme.font_family, 11.5, theme.text_muted, false, None);
-                if t.speed_history.len() >= 2 {
-                    let max_v = t.speed_history.iter().copied().max().unwrap_or(1).max(1024) as f64;
-                    let n = t.speed_history.len();
-                    let pad = 10.0;
-                    let plot_w = (gw - pad * 2.0).max(1.0);
-                    let plot_h = (gh - 34.0).max(1.0);
+                let g = Rect::new(card.x + left_w, body.y, (card.w - left_w - 10.0).max(80.0), (body.h - 6.0).max(0.0));
+                cr.fill_rounded_rect(g.x, g.y, g.w, g.h, inside, theme.field.with_alpha(theme.field.3 / 2));
+                cr.draw_text_vcentered("下载速度", g.x + 10.0, g.y + 8.0 + m.line(m.small) * 0.5, m.small, theme.dim, false, Some(g.w - 20.0));
+                let plot_h = g.h - 20.0 - m.line(m.small);
+                let n = t.speed_history.len();
+                if n >= 2 && plot_h > 4.0 {
+                    let most = t.speed_history.iter().copied().max().unwrap_or(1).max(1024) as f64;
+                    cr.save();
                     cr.new_path();
                     for (i, &v) in t.speed_history.iter().enumerate() {
-                        let px = gx + pad + (i as f64 / (n - 1) as f64) * plot_w;
-                        let py = gy + gh - 8.0 - (v as f64 / max_v) * plot_h;
-                        if i == 0 {
-                            cr.move_to(px, py);
-                        } else {
-                            cr.line_to(px, py);
-                        }
+                        let x = g.x + 10.0 + i as f64 / (n - 1) as f64 * (g.w - 20.0);
+                        let y = g.y + g.h - 8.0 - v as f64 / most * plot_h;
+                        if i == 0 { cr.move_to(x, y) } else { cr.line_to(x, y) }
                     }
                     cr.set_color(theme.accent);
                     cr.set_line_width(2.0);
                     cr.set_round_caps();
                     cr.stroke();
+                    cr.restore();
                 }
+            }
+            InspectorTab::Files if t.files.is_empty() => {
+                cr.draw_text_vcentered("等待元数据…", card.x + 17.0, body.y + 14.0, m.size, theme.dim, false, None);
             }
             InspectorTab::Files => {
-                if t.files.is_empty() {
-                    cr.draw_text("等待元数据解析文件列表…", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
-                } else {
-                    let sig = fast_files_sig(&t.files);
-                    if self.inspector_tree_dirty
-                        || self.inspector_tree_tid != Some(t.id)
-                        || self.inspector_tree_sig != sig
-                    {
-                        let collapsed: HashSet<String> = self
-                            .inspector_collapsed_dirs
-                            .iter()
-                            .filter(|(tid, _)| *tid == t.id)
-                            .map(|(_, k)| k.clone())
-                            .collect();
-                        self.inspector_tree_rows = Arc::new(build_file_tree(
-                            t.files.iter().map(|f| {
-                                (f.index, f.path.as_str(), f.len, f.progress_bytes, f.selected)
-                            }),
-                            &collapsed,
-                        ));
-                        self.inspector_tree_tid = Some(t.id);
-                        self.inspector_tree_sig = sig;
-                        self.inspector_tree_dirty = false;
-                    }
-                    let rows = Arc::clone(&self.inspector_tree_rows);
-                    let has_dirs = rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
-                    let row_h = 26.0;
-                    let total_h = rows.len() as f64 * row_h;
-                    let max_s = (total_h - body_h).max(0.0);
-                    self.inspector_scroll = self.inspector_scroll.clamp(0.0, max_s);
-                    let sb_pad = if max_s > 0.0 { 16.0 } else { 0.0 };
-                    let first_idx = (self.inspector_scroll / row_h).floor().max(0.0) as usize;
-                    let last_idx = ((self.inspector_scroll + body_h) / row_h).ceil().max(0.0) as usize;
-                    let end_idx = last_idx.min(rows.len());
-                    for (i, row) in rows[first_idx..end_idx].iter().enumerate() {
-                        let i = first_idx + i;
-                        let ry = body_y + i as f64 * row_h - self.inspector_scroll;
-                        if ry + row_h < body_y || ry > body_y + body_h {
-                            continue;
-                        }
-                        let row_rect = Rect::new(12.0, ry, w - 24.0 - sb_pad, row_h);
-                        if row_rect.contains(self.mouse_x, self.mouse_y) {
-                            cr.fill_rounded_rect(row_rect.x, row_rect.y, row_rect.w, row_rect.h, 5.0, theme.hover.with_alpha(110));
-                        }
-                        match row {
-                            FileTreeRow::Dir {
-                                key,
-                                name,
-                                depth,
-                                collapsed: is_col,
-                                check,
-                                file_indices,
-                                total_files,
-                                selected_files,
-                                total_bytes,
-                                progress_bytes,
-                            } => {
-                                let base_x = 16.0 + *depth as f64 * 18.0;
-                                draw_chevron(cr, base_x + 6.0, ry + row_h * 0.5, !*is_col, theme.text_muted);
-                                let cb = Rect::new(base_x + 16.0, ry + 5.5, 15.0, 15.0);
-                                draw_tristate_checkbox(cr, cb, *check, theme);
-                                let folder_col = if *check != CheckState::Unchecked {
-                                    theme.accent.with_alpha(200)
-                                } else {
-                                    theme.text_muted
-                                };
-                                draw_folder_icon(cr, cb.x + 27.0, ry + row_h * 0.5, 6.2, folder_col);
-                                let pct = if *total_bytes == 0 {
-                                    100.0
-                                } else {
-                                    (*progress_bytes as f64 / *total_bytes as f64 * 100.0).clamp(0.0, 100.0)
-                                };
-                                let right_text = format!("{}/{} 项 · {} ({:.0}%)", selected_files, total_files, format_bytes(*total_bytes), pct);
-                                let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
-                                let text_x = cb.x + 40.0;
-                                cr.draw_text_vcentered(
-                                    name,
-                                    text_x,
-                                    ry + row_h * 0.5,
-                                    &theme.font_family,
-                                    12.0,
-                                    if *check != CheckState::Unchecked { theme.text } else { theme.text_muted },
-                                    true,
-                                    Some((row_rect.x + row_rect.w - text_x - rw - 14.0).max(60.0)),
-                                );
-                                cr.draw_text_vcentered(
-                                    &right_text,
-                                    row_rect.x + row_rect.w - rw - 6.0,
-                                    ry + row_h * 0.5,
-                                    &theme.font_family,
-                                    11.5,
-                                    theme.text_dim,
-                                    false,
-                                    None,
-                                );
-                                // Row click toggles expand/collapse; checkbox hit pushed after so it takes priority
-                                self.push_hit(
-                                    row_rect,
-                                    HitAction::InspectorToggleDir {
-                                        torrent_id: t.id,
-                                        dir_key: key.clone(),
-                                    },
-                                    CursorShape::Pointer,
-                                );
-                                let cb_hit = Rect::new(cb.x - 2.0, ry, cb.w + 4.0, row_h);
-                                self.push_hit(
-                                    cb_hit,
-                                    HitAction::ToggleDirFiles {
-                                        torrent_id: t.id,
-                                        file_indices: file_indices.clone(),
-                                    },
-                                    CursorShape::Pointer,
-                                );
-                            }
-                            FileTreeRow::File {
-                                index,
-                                name,
-                                depth,
-                                selected,
-                                len,
-                                progress_bytes,
-                            } => {
-                                let indent_x = 16.0 + *depth as f64 * 18.0 + if has_dirs { 16.0 } else { 0.0 };
-                                let cb = Rect::new(indent_x, ry + 5.5, 15.0, 15.0);
-                                draw_tristate_checkbox(
-                                    cr,
-                                    cb,
-                                    if *selected { CheckState::Checked } else { CheckState::Unchecked },
-                                    theme,
-                                );
-                                let pct = if *len == 0 {
-                                    100.0
-                                } else {
-                                    (*progress_bytes as f64 / *len as f64 * 100.0).clamp(0.0, 100.0)
-                                };
-                                let right_text = format!("{} ({:.0}%)", format_bytes(*len), pct);
-                                let (rw, _) = cr.measure_text(&right_text, &theme.font_family, 11.5, false);
-                                let text_x = cb.x + 22.0;
-                                cr.draw_text_vcentered(
-                                    name,
-                                    text_x,
-                                    ry + row_h * 0.5,
-                                    &theme.font_family,
-                                    12.0,
-                                    if *selected { theme.text } else { theme.text_muted },
-                                    false,
-                                    Some((row_rect.x + row_rect.w - text_x - rw - 14.0).max(60.0)),
-                                );
-                                cr.draw_text_vcentered(
-                                    &right_text,
-                                    row_rect.x + row_rect.w - rw - 6.0,
-                                    ry + row_h * 0.5,
-                                    &theme.font_family,
-                                    11.5,
-                                    theme.text_dim,
-                                    false,
-                                    None,
-                                );
-                                self.push_hit(
-                                    row_rect,
-                                    HitAction::ToggleFile {
-                                        torrent_id: t.id,
-                                        file_index: *index,
-                                    },
-                                    CursorShape::Pointer,
-                                );
-                            }
-                        }
-                    }
-                    if max_s > 0.0 {
-                        let sb_x = w - 11.0;
-                        let track_y = body_y + 2.0;
-                        let track_h = body_h - 4.0;
-                        let sb_hit = Rect::new(sb_x - 5.0, track_y, 16.0, track_h);
-                        let active = matches!(self.scroll_drag, Some(ScrollTarget::InspectorFiles { .. }))
-                            || sb_hit.contains(self.mouse_x, self.mouse_y);
-                        draw_thin_scrollbar(cr, sb_x, track_y, track_h, self.inspector_scroll, total_h, active, theme);
-                        self.push_hit(
-                            sb_hit,
-                            HitAction::StartScrollbarDrag(ScrollTarget::InspectorFiles {
-                                track_y,
-                                track_h,
-                                max_s,
-                            }),
-                            CursorShape::Pointer,
-                        );
-                    }
+                let sig = fast_files_sig(&t.files);
+                if self.inspector_tree_dirty || self.inspector_tree_tid != Some(t.id) || self.inspector_tree_sig != sig {
+                    let collapsed: HashSet<String> =
+                        self.inspector_collapsed_dirs.iter().filter(|(tid, _)| *tid == t.id).map(|(_, k)| k.clone()).collect();
+                    self.inspector_tree_rows = Arc::new(build_file_tree(
+                        t.files.iter().map(|f| (f.index, f.path.as_str(), f.len, f.progress_bytes, f.selected)),
+                        &collapsed,
+                    ));
+                    self.inspector_tree_tid = Some(t.id);
+                    self.inspector_tree_sig = sig;
+                    self.inspector_tree_dirty = false;
                 }
+                let rows = Arc::clone(&self.inspector_tree_rows);
+                self.inspector_scroll = self.inspector_scroll.clamp(0.0, (rows.len() as f64 * tree_row_h(theme) - body.h).max(0.0));
+                self.draw_tree(cr, body, m.nested(m.card, LIST_PAD), &rows, self.inspector_scroll, Some(t.id), theme);
+            }
+            InspectorTab::Trackers if t.trackers.is_empty() => {
+                cr.draw_text_vcentered("无 Tracker，仅使用 DHT 和 PEX", card.x + 17.0, body.y + 14.0, m.size, theme.dim, false, None);
             }
             InspectorTab::Trackers => {
-                if t.trackers.is_empty() {
-                    cr.draw_text("无 Tracker（仅使用 DHT / PEX）", 16.0, body_y + 12.0, &theme.font_family, 12.0, theme.text_muted, false, None);
-                } else {
-                    let row_h = 24.0;
-                    for (i, tr) in t.trackers.iter().enumerate() {
-                        let ry = body_y + i as f64 * row_h - self.inspector_scroll;
-                        if ry + row_h < body_y || ry > body_y + body_h {
-                            continue;
-                        }
-                        cr.draw_text(tr, 16.0, ry + 4.0, &theme.font_family, 12.0, theme.text_dim, false, Some(w - 32.0));
+                let row_h = m.line(m.size) + 7.0;
+                let total = t.trackers.len() as f64 * row_h;
+                self.inspector_scroll = self.inspector_scroll.clamp(0.0, (total - body.h).max(0.0));
+                for (i, tr) in t.trackers.iter().enumerate() {
+                    let y = body.y + i as f64 * row_h - self.inspector_scroll;
+                    if y + row_h >= body.y && y <= body.y + body.h {
+                        cr.draw_text_vcentered(tr, card.x + 17.0, y + row_h * 0.5, m.size, theme.text, false, Some(card.w - 40.0));
                     }
                 }
+                self.draw_bar(cr, body, self.inspector_scroll, total, true, theme);
             }
         }
-
         cr.restore();
     }
 
-    fn draw_status_bar(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        h: f64,
-        theme: &Theme,
-        cfg: &AppConfig,
-        snap: &EngineSnapshot,
-    ) {
-        let y = h - STATUS_H;
-        cr.fill_rect(0.0, y, w, STATUS_H, theme.header_bg);
-        cr.fill_rect(0.0, y, w, 1.0, theme.border_subtle);
+    /// Words that can be pressed, with their right end at `right`. Returns where they begin.
+    fn text_button(&mut self, cr: &Context, right: f64, y: f64, h: f64, label: &str, action: HitAction, theme: &Theme) -> f64 {
+        let m = &theme.m;
+        let wide = cr.measure_text(label, m.size, false).0 + 20.0;
+        let r = Rect::new(right - wide, y, wide, h);
+        if self.hot(r) {
+            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, m.nested(m.card, 6.0), theme.hover);
+        }
+        cr.draw_text_centered(label, r.x + r.w * 0.5, r.y + r.h * 0.5, m.size, theme.text, false);
+        self.push_hit(r, action, CursorShape::Pointer);
+        r.x
+    }
 
+    /// A scroll bar that can be dragged. `details` tells the one of the details from the one of a torrent to be added.
+    fn draw_bar(&mut self, cr: &Context, area: Rect, scroll: f64, total: f64, details: bool, theme: &Theme) {
+        let max_s = total - area.h;
+        if max_s < 1.0 {
+            return;
+        }
+        let strip = Rect::new(area.x + area.w - 12.0, area.y, 12.0, area.h);
+        let held = match self.scroll_drag {
+            Some(ScrollTarget::InspectorFiles { .. }) => details,
+            Some(ScrollTarget::AddPreview { .. }) => !details,
+            None => false,
+        };
+        draw_scrollbar(cr, area, scroll, total, if held || self.hot(strip) { 0.4 } else { 0.22 }, theme);
+        let (track_y, track_h) = (area.y, area.h);
+        self.push_hit(
+            strip,
+            HitAction::StartScrollbarDrag(if details {
+                ScrollTarget::InspectorFiles { track_y, track_h, max_s }
+            } else {
+                ScrollTarget::AddPreview { track_y, track_h, max_s }
+            }),
+            CursorShape::Pointer,
+        );
+    }
+
+    /// Files in their folders, of this torrent or of the one that's about to be added.
+    fn draw_tree(&mut self, cr: &Context, area: Rect, radius: f64, rows: &[FileTreeRow], scroll: f64, torrent: Option<usize>, theme: &Theme) {
+        const BOX: f64 = 18.0;
+        let m = &theme.m;
+        let row_h = tree_row_h(theme);
+        let total = rows.len() as f64 * row_h;
+        let wide = area.w - if total > area.h + 1.0 { 12.0 } else { 0.0 };
+        let has_dirs = rows.iter().any(|r| matches!(r, FileTreeRow::Dir { .. }));
+        let in_sight = area.contains(self.mouse_x, self.mouse_y);
+        let first = (scroll / row_h).floor().max(0.0) as usize;
+        let last = (((scroll + area.h) / row_h).ceil().max(0.0) as usize).min(rows.len());
+        for (i, row) in rows.iter().enumerate().take(last).skip(first) {
+            let r = Rect::new(area.x, area.y + i as f64 * row_h - scroll, wide, row_h);
+            let cy = r.y + row_h * 0.5;
+            if in_sight && self.hot(r) {
+                cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.hover);
+            }
+            let share = |done: u64, all: u64| if all == 0 { 100.0 } else { (done as f64 / all as f64 * 100.0).clamp(0.0, 100.0) };
+            let (depth, check, name, about) = match row {
+                FileTreeRow::Dir { depth, check, name, total_files, selected_files, total_bytes, progress_bytes, .. } => {
+                    let count = if selected_files == total_files { format!("{total_files} 项") } else { format!("{selected_files}/{total_files} 项") };
+                    let done = if torrent.is_some() { format!(" · {:.0}%", share(*progress_bytes, *total_bytes)) } else { String::new() };
+                    (*depth, *check, name, format!("{count} · {}{done}", format_bytes(*total_bytes)))
+                }
+                FileTreeRow::File { depth, selected, name, len, progress_bytes, .. } => {
+                    let done = if torrent.is_some() { format!(" · {:.0}%", share(*progress_bytes, *len)) } else { String::new() };
+                    (*depth, if *selected { CheckState::Checked } else { CheckState::Unchecked }, name, format!("{}{done}", format_bytes(*len)))
+                }
+            };
+            let color = if check == CheckState::Unchecked { theme.dim } else { theme.text };
+            // Folders in folders in folders still leave room for their names.
+            let mut x = r.x + 8.0 + (depth as f64 * 18.0).min(wide * 0.4);
+            if let FileTreeRow::Dir { collapsed, .. } = row {
+                icons::draw(cr, if *collapsed { Icon::ChevronRight } else { Icon::ChevronDown }, x + 6.0, cy, 14.0, theme.dim);
+            }
+            if has_dirs {
+                x += 18.0;
+            }
+            let tick = Rect::new(x, cy - BOX * 0.5, BOX, BOX);
+            draw_check(cr, tick, check, theme);
+            x += BOX + 9.0;
+            if let FileTreeRow::Dir { .. } = row {
+                icons::draw(cr, Icon::Folder, x + 8.0, cy, 16.0, color);
+                x += 24.0;
+            }
+            let about_w = cr.measure_text(&about, m.small, false).0;
+            let about_x = r.x + r.w - 10.0 - about_w;
+            cr.draw_text_vcentered(name, x, cy, m.size, color, false, Some((about_x - 12.0 - x).max(40.0)));
+            cr.draw_text_vcentered(&about, about_x, cy, m.small, theme.dim, false, None);
+
+            let Some(seen) = r.within(area) else { continue };
+            let (all, only) = match (row, torrent) {
+                (FileTreeRow::Dir { key, file_indices, .. }, Some(id)) => (
+                    HitAction::InspectorToggleDir { torrent_id: id, dir_key: key.clone() },
+                    Some(HitAction::ToggleDirFiles { torrent_id: id, file_indices: file_indices.clone() }),
+                ),
+                (FileTreeRow::Dir { key, file_indices, .. }, None) => {
+                    (HitAction::ModalToggleDirCollapse(key.clone()), Some(HitAction::ModalTogglePreviewDir(file_indices.clone())))
+                }
+                (FileTreeRow::File { index, .. }, Some(id)) => (HitAction::ToggleFile { torrent_id: id, file_index: *index }, None),
+                (FileTreeRow::File { index, .. }, None) => (HitAction::ModalTogglePreviewFile(*index), None),
+            };
+            self.push_hit(seen, all, CursorShape::Pointer);
+            if let Some(only) = only {
+                self.push_hit(Rect::new(tick.x - 4.0, seen.y, BOX + 8.0, seen.h), only, CursorShape::Pointer);
+            }
+        }
+        self.draw_bar(cr, area, scroll, total, torrent.is_some(), theme);
+    }
+
+    fn draw_status_bar(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, cfg: &AppConfig, snap: &EngineSnapshot) {
+        let m = &theme.m;
+        let mid = h - status_h(theme) * 0.5;
+        let left = PAD + 12.0;
         if self.modal_t == 0.0
             && let Some(toast) = self.active_toast()
         {
             cr.save();
             cr.set_alpha(self.toast_alpha());
-            cr.draw_text_vcentered(
-                toast,
-                18.0,
-                y + STATUS_H * 0.5,
-                &theme.font_family,
-                12.5,
-                theme.text,
-                false,
-                Some((w * 0.55).max(140.0)),
-            );
+            cr.draw_text_vcentered(toast, left, mid, m.small, theme.text, false, Some((w * 0.55).max(140.0)));
             cr.restore();
         } else if !snap.torrents.is_empty() {
-            let left_text = format!("{} 个任务", snap.torrents.len());
-            cr.draw_text_vcentered(
-                &left_text,
-                18.0,
-                y + STATUS_H * 0.5,
-                &theme.font_family,
-                12.5,
-                theme.text_muted,
-                false,
-                Some((w * 0.55).max(140.0)),
-            );
+            cr.draw_text_vcentered(&format!("{} 个任务", snap.torrents.len()), left, mid, m.small, theme.dim, false, None);
         }
 
-        // Right: global speeds; show clickable rate-limit badge ONLY when rate-limiting is actually active
-        if !snap.torrents.is_empty() || cfg.alt_speed_enabled {
-            let speed_text = format!(
-                "↓ {}   ↑ {}",
-                format_speed(snap.total_down_bps),
-                format_speed(snap.total_up_bps)
-            );
-            let (sw, _) = cr.measure_text(&speed_text, &theme.font_family, 12.5, false);
-            cr.draw_text_vcentered(
-                &speed_text,
-                w - sw - 18.0,
-                y + STATUS_H * 0.5,
-                &theme.font_family,
-                12.5,
-                theme.text_muted,
-                false,
-                None,
-            );
-
-            if cfg.alt_speed_enabled {
-                let badge_label = "已限速";
-                let (tw, _) = cr.measure_text(badge_label, &theme.font_family, 12.0, true);
-                let tr = Rect::new(w - sw - tw - 46.0, y + 5.0, tw + 16.0, 22.0);
-                let hov = tr.contains(self.mouse_x, self.mouse_y) && self.modal.is_none();
-                let bg = theme.warning.with_alpha(if hov { 65 } else { 42 });
-                cr.fill_rounded_rect(tr.x, tr.y, tr.w, tr.h, 6.0, bg);
-                cr.draw_text_centered(
-                    badge_label,
-                    tr.x + tr.w * 0.5,
-                    tr.y + tr.h * 0.5,
-                    &theme.font_family,
-                    12.0,
-                    theme.warning,
-                    true,
-                );
-                self.push_hit(tr, HitAction::ToggleAltSpeed, CursorShape::Pointer);
-            }
-        }
-    }
-
-    fn draw_main_menu(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        lift: f64,
-        theme: &Theme,
-        cfg: &AppConfig,
-        snap: &EngineSnapshot,
-        interactive: bool,
-    ) {
-        enum Entry {
-            Item(&'static str, &'static str, HitAction, bool),
-            Divider,
-        }
-        let mut entries: Vec<Entry> = Vec::with_capacity(10);
-        entries.push(Entry::Item("添加任务", "Ctrl+O", HitAction::OpenAdd, false));
-        if !snap.torrents.is_empty() {
-            entries.push(Entry::Item("全部继续", "", HitAction::MainMenuResumeAll, false));
-            entries.push(Entry::Item("全部暂停", "", HitAction::MainMenuPauseAll, false));
-        }
-        entries.push(Entry::Item(
-            "限速模式",
-            if cfg.alt_speed_enabled { "✓" } else { "" },
-            HitAction::ToggleAltSpeed,
-            false,
-        ));
-        entries.push(Entry::Divider);
-        entries.push(Entry::Item("设置", "Ctrl+,", HitAction::OpenSettings, false));
-        entries.push(Entry::Item("快捷键", "F1", HitAction::OpenShortcuts, false));
-        entries.push(Entry::Item("关于 种子下载器", "", HitAction::OpenAbout, false));
-        entries.push(Entry::Divider);
-        entries.push(Entry::Item("退出", "Ctrl+Q", HitAction::QuitApp, true));
-
-        let mw = 196.0;
-        let item_h = 32.0;
-        let div_h = 9.0;
-        let body_h: f64 = entries
-            .iter()
-            .map(|e| match e {
-                Entry::Item(..) => item_h,
-                Entry::Divider => div_h,
-            })
-            .sum();
-        let mh = body_h + 10.0;
-        let mx = (w - mw - 12.0).max(8.0);
-        let my = HEADER_H + 4.0 - lift;
-
-        cr.shadow(mx, my, mw, mh, 10.0, 14.0, if theme.dark { 130 } else { 55 });
-        cr.fill_rounded_rect(mx, my, mw, mh, 10.0, theme.surface);
-        cr.stroke_rounded_rect(mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 10.0, 1.0, theme.border);
-
-        if interactive {
-            self.push_hit(Rect::new(mx, my, mw, mh), HitAction::None, CursorShape::Default);
-        }
-
-        let mut cy = my + 5.0;
-        for entry in entries {
-            match entry {
-                Entry::Divider => {
-                    cr.fill_rect(mx + 10.0, cy + 4.0, mw - 20.0, 1.0, theme.border_subtle);
-                    cy += div_h;
-                }
-                Entry::Item(label, right_hint, action, danger) => {
-                    let r = Rect::new(mx + 5.0, cy, mw - 10.0, item_h);
-                    let hov = interactive && r.contains(self.mouse_x, self.mouse_y);
-                    if hov {
-                        cr.fill_rounded_rect(
-                            r.x,
-                            r.y,
-                            r.w,
-                            r.h,
-                            6.0,
-                            if danger { theme.danger.with_alpha(38) } else { theme.hover },
-                        );
-                    }
-                    cr.draw_text_vcentered(
-                        label,
-                        r.x + 11.0,
-                        r.y + r.h * 0.5,
-                        &theme.font_family,
-                        13.0,
-                        if danger { theme.danger } else { theme.text },
-                        false,
-                        None,
-                    );
-                    if !right_hint.is_empty() {
-                        if right_hint == "✓" {
-                            draw_checkmark(cr, r.x + r.w - 16.0, r.y + r.h * 0.5, 9.0, theme.accent);
-                        } else {
-                            let (hw, _) = cr.measure_text(right_hint, &theme.font_family, 11.5, false);
-                            cr.draw_text_vcentered(
-                                right_hint,
-                                r.x + r.w - hw - 10.0,
-                                r.y + r.h * 0.5,
-                                &theme.font_family,
-                                11.5,
-                                theme.text_muted,
-                                false,
-                                None,
-                            );
-                        }
-                    }
-                    if interactive {
-                        self.push_hit(r, action, CursorShape::Pointer);
-                    }
-                    cy += item_h;
-                }
-            }
-        }
-    }
-
-    fn draw_context_menu(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        h: f64,
-        theme: &Theme,
-        snap: &EngineSnapshot,
-        menu: &ContextMenu,
-        interactive: bool,
-    ) {
-        let Some(t) = snap.torrents.iter().find(|x| x.id == menu.torrent_id) else {
+        if snap.torrents.is_empty() && !cfg.alt_speed_enabled {
             return;
-        };
-        let items = [
-            (if t.phase == TorrentPhase::Paused { "▸  继续任务" } else { "‖  暂停任务" }, false),
-            ("↗  打开所在目录", false),
-            ("⧉  复制磁力链接", false),
-            ("☑  选择下载文件", false),
-            ("✕  移除任务…", true),
-        ];
-        let mw = 176.0;
-        let item_h = 32.0;
-        let mh = items.len() as f64 * item_h + 10.0;
-        let mx = menu.x.min(w - mw - 8.0).max(8.0);
-        let my = menu.y.min(h - mh - 8.0).max(8.0);
-
-        cr.shadow(mx, my, mw, mh, 10.0, 14.0, if theme.dark { 120 } else { 55 });
-        cr.fill_rounded_rect(mx, my, mw, mh, 10.0, theme.surface);
-        cr.stroke_rounded_rect(mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 10.0, 1.0, theme.border);
-
-        for (i, (label, danger)) in items.iter().enumerate() {
-            let r = Rect::new(mx + 5.0, my + 5.0 + i as f64 * item_h, mw - 10.0, item_h);
-            let hov = r.contains(self.mouse_x, self.mouse_y);
-            if hov {
-                cr.fill_rounded_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    6.0,
-                    if *danger { theme.danger.with_alpha(40) } else { theme.hover },
-                );
-            }
-            cr.draw_text_vcentered(
-                label,
-                r.x + 10.0,
-                r.y + r.h * 0.5,
-                &theme.font_family,
-                12.5,
-                if *danger { theme.danger } else { theme.text },
-                false,
-                None,
-            );
-            if interactive {
-                self.push_hit(
-                    r,
-                    HitAction::ContextAction {
-                        torrent_id: menu.torrent_id,
-                        idx: i,
-                    },
-                    CursorShape::Pointer,
-                );
-            }
+        }
+        let speed = format!("↓ {}   ↑ {}", format_speed(snap.total_down_bps), format_speed(snap.total_up_bps));
+        let x = w - PAD - 12.0 - cr.measure_text(&speed, m.small, false).0;
+        cr.draw_text_vcentered(&speed, x, mid, m.small, theme.dim, false, None);
+        if cfg.alt_speed_enabled {
+            let label = "已限速";
+            let high = m.line(m.small) + 5.0;
+            let wide = cr.measure_text(label, m.small, false).0 + 16.0;
+            let r = Rect::new(x - 12.0 - wide, mid - high * 0.5, wide, high);
+            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, if self.hot(r) { theme.hover } else { theme.field });
+            cr.draw_text_centered(label, r.x + r.w * 0.5, mid, m.small, theme.warning, false);
+            self.push_hit(r, HitAction::ToggleAltSpeed, CursorShape::Pointer);
         }
     }
 
-    fn draw_modal(
-        &mut self,
-        cr: &Context,
-        w: f64,
-        h: f64,
-        lift: f64,
-        theme: &Theme,
-        modal: &Modal,
-        interactive: bool,
-    ) {
-        // Dim backdrop
-        cr.fill_rect(0.0, 0.0, w, h, Rgba(0, 0, 0, if theme.dark { 130 } else { 85 }));
-        // Clicking outside modal cancels it
-        if interactive {
-            self.push_hit(Rect::new(0.0, 0.0, w, h), HitAction::ModalCancel, CursorShape::Default);
-        }
+    /// Where a menu is and what's in it. None once what it was about is gone.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_menu(&self, cr: &Context, w: f64, h: f64, theme: &Theme, cfg: &AppConfig, snap: &EngineSnapshot, menu: &OpenMenu) -> Option<MenuLayout> {
+        let m = &theme.m;
+        let item = |icon, label, hint, action| MenuEntry::Item { icon, label, hint, action, ticked: false, danger: false };
+        let entries = match menu {
+            OpenMenu::Context(c) => {
+                let t = snap.torrents.iter().find(|t| t.id == c.torrent_id)?;
+                let act = |idx| HitAction::ContextAction { torrent_id: c.torrent_id, idx };
+                vec![
+                    if t.phase == TorrentPhase::Paused { item(Icon::Play, "继续任务", "空格", act(0)) } else { item(Icon::Pause, "暂停任务", "空格", act(0)) },
+                    item(Icon::Folder, "打开所在目录", "Enter", act(1)),
+                    item(Icon::Copy, "复制磁力链接", "", act(2)),
+                    item(Icon::Select, "选择下载文件", "", act(3)),
+                    MenuEntry::Line,
+                    MenuEntry::Item { icon: Icon::Trash, label: "移除任务…", hint: "Delete", action: act(4), ticked: false, danger: true },
+                ]
+            }
+            OpenMenu::Main => {
+                let mut v = vec![item(Icon::Add, "添加任务", "Ctrl+O", HitAction::OpenAdd)];
+                if !snap.torrents.is_empty() {
+                    v.push(item(Icon::Play, "全部继续", "", HitAction::MainMenuResumeAll));
+                    v.push(item(Icon::Pause, "全部暂停", "", HitAction::MainMenuPauseAll));
+                }
+                v.push(MenuEntry::Item { icon: Icon::Speed, label: "限速模式", hint: "", action: HitAction::ToggleAltSpeed, ticked: cfg.alt_speed_enabled, danger: false });
+                v.push(MenuEntry::Line);
+                v.push(item(Icon::Settings, "设置", "Ctrl+,", HitAction::OpenSettings));
+                v.push(item(Icon::Keyboard, "快捷键", "F1", HitAction::OpenShortcuts));
+                v.push(item(Icon::Info, "关于种子下载器", "", HitAction::OpenAbout));
+                v.push(MenuEntry::Line);
+                v.push(item(Icon::Quit, "退出", "Ctrl+Q", HitAction::QuitApp));
+                v
+            }
+        };
+        let item_h = m.high(32.0);
+        let wide = entries.iter().fold(0.0_f64, |most, e| match e {
+            MenuEntry::Item { label, hint, .. } => {
+                let hint = if hint.is_empty() { 0.0 } else { 28.0 + cr.measure_text(hint, m.small, false).0 };
+                most.max(cr.measure_text(label, m.size, false).0 + hint)
+            }
+            MenuEntry::Line => most,
+        });
+        let mw = (MENU_PAD * 2.0 + 10.0 + 16.0 + 10.0 + wide + 10.0).ceil().max(200.0).min(w - 16.0);
+        let mh = MENU_PAD * 2.0 + entries.iter().map(|e| if matches!(e, MenuEntry::Line) { MENU_LINE } else { item_h }).sum::<f64>();
+        let (x, y, at) = match menu {
+            OpenMenu::Context(c) => {
+                // On the other side of the pointer where there's no room on this one.
+                let side = |at: f64, long: f64, room: f64| {
+                    let start = if at + long > room - 8.0 && at - long >= 8.0 { at - long } else { at };
+                    start.min(room - long - 8.0).max(8.0)
+                };
+                (side(c.x, mw, w), side(c.y, mh, h), (c.x, c.y))
+            }
+            OpenMenu::Main => {
+                let b = self.main_menu_at;
+                (b.x + b.w - mw, b.y + b.h + 4.0, (b.x + b.w, b.y + b.h + 4.0))
+            }
+        };
+        let rect = Rect::new(x.max(8.0), y, mw, mh);
+        Some(MenuLayout {
+            rect,
+            at: (at.0.clamp(rect.x, rect.x + mw), at.1.clamp(rect.y, rect.y + mh)),
+            item_h,
+            entries,
+        })
+    }
 
+    fn draw_menu(&mut self, cr: &Context, theme: &Theme, menu: &MenuLayout) {
+        let (m, r) = (&theme.m, menu.rect);
+        draw_floating(cr, r, m.outer, MENU_SHADOW, theme);
+        self.push_hit(r, HitAction::None, CursorShape::Default);
+        let radius = m.nested(m.outer, MENU_PAD);
+        let mut y = r.y + MENU_PAD;
+        for e in &menu.entries {
+            let MenuEntry::Item { icon, label, hint, action, ticked, danger } = e else {
+                cr.fill_rect(r.x + MENU_PAD + 10.0, y + 4.0, r.w - (MENU_PAD + 10.0) * 2.0, 1.0, theme.rule);
+                y += MENU_LINE;
+                continue;
+            };
+            let i = Rect::new(r.x + MENU_PAD, y, r.w - MENU_PAD * 2.0, menu.item_h);
+            let cy = i.y + i.h * 0.5;
+            if self.hot(i) {
+                cr.fill_rounded_rect(i.x, i.y, i.w, i.h, radius, theme.hover);
+            }
+            let color = if *danger { theme.danger } else { theme.text };
+            icons::draw(cr, *icon, i.x + 18.0, cy, 16.0, color);
+            let mut right = i.x + i.w - 10.0;
+            if *ticked {
+                icons::draw(cr, Icon::Tick, right - 8.0, cy, 16.0, theme.accent);
+                right -= 24.0;
+            } else if !hint.is_empty() {
+                let hint_w = cr.measure_text(hint, m.small, false).0;
+                cr.draw_text_vcentered(hint, right - hint_w, cy, m.small, theme.dim, false, None);
+                right -= hint_w + 8.0;
+            }
+            cr.draw_text_vcentered(label, i.x + 36.0, cy, m.size, color, false, Some(right - i.x - 36.0));
+            self.push_hit(i, action.clone(), CursorShape::Pointer);
+            y += menu.item_h;
+        }
+    }
+
+    fn draw_modal(&mut self, cr: &Context, w: f64, h: f64, theme: &Theme, modal: &Modal) {
+        let m = &theme.m;
+        cr.fill_rect(0.0, 0.0, w, h, Rgba(0, 0, 0, 89));
+        self.push_hit(Rect::new(0.0, 0.0, w, h), HitAction::ModalCancel, CursorShape::Default);
+
+        let (line, field_h) = (m.line(m.size), m.high(38.0));
         match modal {
             Modal::Add {
                 target,
@@ -1985,745 +1501,401 @@ impl UiState {
                 total_dir_count,
                 ..
             } => {
-                let mw = 580.0_f64.min(w - 32.0);
-                let has_files = !files.is_empty();
-                let has_dirs = *total_dir_count > 0;
-                let file_row_h = 26.0;
-                let visible_rows = tree_rows.len().min(8);
-                let preview_block_h = if has_files {
-                    32.0 + (visible_rows as f64 * file_row_h) + 8.0
-                } else if *preview_loading || preview_error.is_some() {
-                    40.0
-                } else {
-                    0.0
+                let (row_h, head_h) = (tree_row_h(theme), m.high(38.0));
+                let fixed = field_h * 2.0 + GAP;
+                // As many files as there's room for, up to eight.
+                let room = h - 16.0 - dialog_h(theme, fixed) - GAP - head_h - LIST_PAD;
+                let rows = (tree_rows.len().min(8) as f64).min((room / row_h).floor()).max(1.0);
+                let list_h = if files.is_empty() { 0.0 } else { head_h + rows * row_h + LIST_PAD };
+                let says = match preview_error {
+                    _ if !files.is_empty() => None,
+                    Some(e) => Some((e.as_str(), theme.danger)),
+                    None => preview_loading.then_some(("正在解析种子内容，也可以直接下载…", theme.dim)),
                 };
-                let mh = 246.0 + if preview_block_h > 0.0 { preview_block_h + 14.0 } else { 0.0 };
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "添加任务", theme);
+                let more = if list_h > 0.0 { list_h + GAP } else if says.is_some() { line + GAP } else { 0.0 };
+                let d = self.dialog(cr, w, h, 580.0, fixed + more, "添加任务", theme);
+                let mut y = d.y;
 
-                // Field 0: Magnet / torrent file
-                cr.draw_text("磁力链接或种子文件", mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp0 = Rect::new(mx + 20.0, my + 76.0, mw - 164.0, 34.0);
-                self.draw_input_box(cr, inp0, target, "粘贴磁力链接或选择 .torrent 文件", *focus == 0, theme);
-                self.push_hit(inp0, HitAction::ModalFocus(0), CursorShape::Text);
+                let (paste_w, pick_w) = (button_w(cr, "粘贴", theme), button_w(cr, "文件", theme));
+                let r = Rect::new(d.x, y, d.w - paste_w - pick_w - 16.0, field_h);
+                self.push_hit(r, HitAction::ModalFocus(0), CursorShape::Text);
+                draw_field(cr, r, m.item, target, *focus == 0, &FieldLook { hint: "磁力链接或种子文件", ..FieldLook::default() }, theme);
+                let r = Rect::new(r.x + r.w + 8.0, y, paste_w, field_h);
+                self.button(cr, r, "粘贴", Look::Plain, HitAction::ModalPasteTarget, theme);
+                self.button(cr, Rect::new(r.x + r.w + 8.0, y, pick_w, field_h), "文件", Look::Plain, HitAction::ModalBrowseFile, theme);
+                y += field_h + GAP;
 
-                let paste_r = Rect::new(inp0.x + inp0.w + 8.0, inp0.y, 56.0, 34.0);
-                self.draw_button(cr, paste_r, "粘贴", false, false, theme);
-                self.push_hit(paste_r, HitAction::ModalPasteTarget, CursorShape::Pointer);
+                if list_h > 0.0 {
+                    let r = Rect::new(d.x, y, d.w, list_h);
+                    let radius = m.nested(m.outer, 4.0);
+                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.field.with_alpha(theme.field.3 / 2));
 
-                let pick_r = Rect::new(paste_r.x + paste_r.w + 6.0, inp0.y, 54.0, 34.0);
-                self.draw_button(cr, pick_r, "文件", false, false, theme);
-                self.push_hit(pick_r, HitAction::ModalBrowseFile, CursorShape::Pointer);
-
-                let mut cur_y = my + 124.0;
-                if has_files {
-                    let box_r = Rect::new(mx + 20.0, cur_y, mw - 40.0, preview_block_h);
-                    cr.fill_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, 8.0, theme.input_bg);
-                    cr.stroke_rounded_rect(box_r.x + 0.5, box_r.y + 0.5, box_r.w - 1.0, box_r.h - 1.0, 8.0, 1.0, theme.border_subtle);
-
-                    let sel_count = files.iter().filter(|f| f.selected).count();
-                    let sel_bytes: u64 = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
-                    let summary = if let Some(name) = preview_name {
-                        format!("{}  ·  已选 {}/{} ({})", name, sel_count, files.len(), format_bytes(sel_bytes))
-                    } else {
-                        format!("已选 {}/{} 个文件 · {}", sel_count, files.len(), format_bytes(sel_bytes))
-                    };
-                    cr.draw_text_vcentered(
-                        &summary,
-                        box_r.x + 10.0,
-                        box_r.y + 16.0,
-                        &theme.font_family,
-                        12.0,
-                        theme.text_dim,
-                        false,
-                        Some(box_r.w - if has_dirs { 116.0 } else { 70.0 }),
-                    );
-
-                    let all_selected = sel_count == files.len();
-                    let toggle_lbl = if all_selected { "全不选" } else { "全选" };
-                    let toggle_w = if all_selected { 50.0 } else { 38.0 };
-                    let toggle_r = Rect::new(box_r.x + box_r.w - toggle_w - 8.0, box_r.y + 5.0, toggle_w, 22.0);
-                    let mut hdr_btns: Vec<(Rect, &str, HitAction)> = vec![
-                        (toggle_r, toggle_lbl, HitAction::ModalPreviewToggleSelectAll),
-                    ];
-                    if has_dirs {
-                        let col_r = Rect::new(toggle_r.x - 44.0, box_r.y + 5.0, 40.0, 22.0);
-                        let col_lbl = if collapsed_dirs.len() >= *total_dir_count { "展开" } else { "折叠" };
-                        hdr_btns.push((col_r, col_lbl, HitAction::ModalPreviewToggleCollapseAll));
+                    let chosen = files.iter().filter(|f| f.selected).count();
+                    let bytes: u64 = files.iter().filter(|f| f.selected).map(|f| f.len).sum();
+                    let b_h = m.high(30.0).min(head_h - 8.0);
+                    let mut x = r.x + r.w - LIST_PAD;
+                    let all = chosen == files.len();
+                    x = self.text_button(cr, x, r.y + 4.0, b_h, if all { "全不选" } else { "全选" }, HitAction::ModalPreviewToggleSelectAll, theme);
+                    if *total_dir_count > 0 {
+                        let label = if collapsed_dirs.len() >= *total_dir_count { "展开" } else { "折叠" };
+                        x = self.text_button(cr, x, r.y + 4.0, b_h, label, HitAction::ModalPreviewToggleCollapseAll, theme);
                     }
-                    for (r, lbl, act) in hdr_btns {
-                        if interactive && r.contains(self.mouse_x, self.mouse_y) {
-                            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0, theme.hover);
-                        }
-                        cr.draw_text_centered(lbl, r.x + r.w * 0.5, r.y + r.h * 0.5, &theme.font_family, 11.5, theme.accent, false);
-                        if interactive {
-                            self.push_hit(r, act, CursorShape::Pointer);
-                        }
-                    }
+                    let mid = r.y + 4.0 + b_h * 0.5;
+                    let sum = format!("{chosen}/{} · {}", files.len(), format_bytes(bytes));
+                    let sum_w = cr.measure_text(&sum, m.small, false).0;
+                    cr.draw_text_vcentered(&sum, x - 8.0 - sum_w, mid, m.small, theme.dim, false, None);
+                    let name = preview_name.as_deref().unwrap_or("文件");
+                    cr.draw_text_vcentered(name, r.x + 12.0, mid, m.size, theme.text, false, Some((x - sum_w - 20.0 - r.x - 12.0).max(40.0)));
 
-                    cr.fill_rect(box_r.x + 1.0, box_r.y + 31.0, box_r.w - 2.0, 1.0, theme.border_subtle);
-
-                    let list_top = box_r.y + 34.0;
-                    let list_h = box_r.h - 38.0;
-                    let total_h = tree_rows.len() as f64 * file_row_h;
-                    let max_s = (total_h - list_h).max(0.0);
-                    let scroll = file_scroll.clamp(0.0, max_s);
-                    let sb_pad = if max_s > 0.0 { 16.0 } else { 0.0 };
-
+                    let area = Rect::new(r.x + LIST_PAD, r.y + head_h, r.w - LIST_PAD * 2.0, rows * row_h);
+                    self.add_scroll_max = (tree_rows.len() as f64 * row_h - area.h).max(0.0);
                     cr.save();
-                    cr.clip_rect(box_r.x + 2.0, list_top, box_r.w - 4.0, list_h);
-                    let first_idx = (scroll / file_row_h).floor().max(0.0) as usize;
-                    let last_idx = ((scroll + list_h) / file_row_h).ceil().max(0.0) as usize;
-                    let end_idx = last_idx.min(tree_rows.len());
-                    for (i, row) in tree_rows[first_idx..end_idx].iter().enumerate() {
-                        let i = first_idx + i;
-                        let ry = list_top + i as f64 * file_row_h - scroll;
-                        if ry + file_row_h < list_top || ry > list_top + list_h {
-                            continue;
-                        }
-                        let row_r = Rect::new(box_r.x + 6.0, ry, box_r.w - 12.0 - sb_pad, file_row_h);
-                        if interactive && row_r.contains(self.mouse_x, self.mouse_y) {
-                            cr.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, 5.0, theme.hover.with_alpha(120));
-                        }
-                        match row {
-                            FileTreeRow::Dir {
-                                key,
-                                name,
-                                depth,
-                                collapsed: is_col,
-                                check,
-                                file_indices,
-                                total_files,
-                                selected_files,
-                                total_bytes,
-                                ..
-                            } => {
-                                let base_x = row_r.x + 4.0 + *depth as f64 * 18.0;
-                                draw_chevron(cr, base_x + 6.0, ry + file_row_h * 0.5, !*is_col, theme.text_muted);
-                                let cb = Rect::new(base_x + 16.0, ry + 5.5, 15.0, 15.0);
-                                draw_tristate_checkbox(cr, cb, *check, theme);
-                                let folder_col = if *check != CheckState::Unchecked {
-                                    theme.accent.with_alpha(200)
-                                } else {
-                                    theme.text_muted
-                                };
-                                draw_folder_icon(cr, cb.x + 27.0, ry + file_row_h * 0.5, 6.2, folder_col);
-                                let sz = if *selected_files == *total_files {
-                                    format!("{} 项 · {}", total_files, format_bytes(*total_bytes))
-                                } else {
-                                    format!("{}/{} 项 · {}", selected_files, total_files, format_bytes(*total_bytes))
-                                };
-                                let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
-                                let text_x = cb.x + 40.0;
-                                cr.draw_text_vcentered(
-                                    name,
-                                    text_x,
-                                    ry + file_row_h * 0.5,
-                                    &theme.font_family,
-                                    12.0,
-                                    if *check != CheckState::Unchecked { theme.text } else { theme.text_muted },
-                                    true,
-                                    Some((row_r.x + row_r.w - text_x - sw - 12.0).max(60.0)),
-                                );
-                                cr.draw_text_vcentered(
-                                    &sz,
-                                    row_r.x + row_r.w - sw - 6.0,
-                                    ry + file_row_h * 0.5,
-                                    &theme.font_family,
-                                    11.5,
-                                    theme.text_muted,
-                                    false,
-                                    None,
-                                );
-                                if interactive {
-                                    self.push_hit(row_r, HitAction::ModalToggleDirCollapse(key.clone()), CursorShape::Pointer);
-                                    let cb_hit = Rect::new(cb.x - 2.0, ry, cb.w + 4.0, file_row_h);
-                                    self.push_hit(cb_hit, HitAction::ModalTogglePreviewDir(file_indices.clone()), CursorShape::Pointer);
-                                }
-                            }
-                            FileTreeRow::File {
-                                index,
-                                name,
-                                depth,
-                                selected,
-                                len,
-                                ..
-                            } => {
-                                let indent_x = row_r.x + 4.0 + *depth as f64 * 18.0 + if has_dirs { 16.0 } else { 0.0 };
-                                let cb = Rect::new(indent_x, ry + 5.5, 15.0, 15.0);
-                                draw_tristate_checkbox(
-                                    cr,
-                                    cb,
-                                    if *selected { CheckState::Checked } else { CheckState::Unchecked },
-                                    theme,
-                                );
-                                let sz = format_bytes(*len);
-                                let (sw, _) = cr.measure_text(&sz, &theme.font_family, 11.5, false);
-                                let text_x = cb.x + 22.0;
-                                cr.draw_text_vcentered(
-                                    name,
-                                    text_x,
-                                    ry + file_row_h * 0.5,
-                                    &theme.font_family,
-                                    12.0,
-                                    if *selected { theme.text } else { theme.text_muted },
-                                    false,
-                                    Some((row_r.x + row_r.w - text_x - sw - 12.0).max(60.0)),
-                                );
-                                cr.draw_text_vcentered(
-                                    &sz,
-                                    row_r.x + row_r.w - sw - 6.0,
-                                    ry + file_row_h * 0.5,
-                                    &theme.font_family,
-                                    11.5,
-                                    theme.text_muted,
-                                    false,
-                                    None,
-                                );
-                                if interactive {
-                                    self.push_hit(row_r, HitAction::ModalTogglePreviewFile(*index), CursorShape::Pointer);
-                                }
-                            }
-                        }
-                    }
-                    if max_s > 0.0 {
-                        let sb_x = box_r.x + box_r.w - 11.0;
-                        let track_y = list_top + 2.0;
-                        let track_h = list_h - 4.0;
-                        let sb_hit = Rect::new(sb_x - 5.0, track_y, 16.0, track_h);
-                        let active = matches!(self.scroll_drag, Some(ScrollTarget::AddPreview { .. }))
-                            || (interactive && sb_hit.contains(self.mouse_x, self.mouse_y));
-                        draw_thin_scrollbar(cr, sb_x, track_y, track_h, scroll, total_h, active, theme);
-                        if interactive {
-                            self.push_hit(
-                                sb_hit,
-                                HitAction::StartScrollbarDrag(ScrollTarget::AddPreview {
-                                    track_y,
-                                    track_h,
-                                    max_s,
-                                }),
-                                CursorShape::Pointer,
-                            );
-                        }
-                    }
+                    cr.clip_rect(area.x, area.y, area.w, area.h);
+                    self.draw_tree(cr, area, m.nested(radius, LIST_PAD), tree_rows, file_scroll.clamp(0.0, self.add_scroll_max), None, theme);
                     cr.restore();
-                    cur_y += preview_block_h + 14.0;
-                } else if *preview_loading {
-                    let box_r = Rect::new(mx + 20.0, cur_y, mw - 40.0, preview_block_h);
-                    cr.fill_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, 8.0, theme.input_bg);
-                    cr.draw_text_vcentered(
-                        "正在解析种子内容，也可直接开始下载…",
-                        box_r.x + 12.0,
-                        box_r.y + box_r.h * 0.5,
-                        &theme.font_family,
-                        12.0,
-                        theme.text_muted,
-                        false,
-                        Some(box_r.w - 24.0),
-                    );
-                    cur_y += preview_block_h + 14.0;
-                } else if let Some(err) = preview_error {
-                    let box_r = Rect::new(mx + 20.0, cur_y, mw - 40.0, preview_block_h);
-                    cr.fill_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, 8.0, theme.danger.with_alpha(28));
-                    cr.draw_text_vcentered(
-                        err,
-                        box_r.x + 12.0,
-                        box_r.y + box_r.h * 0.5,
-                        &theme.font_family,
-                        12.0,
-                        theme.danger,
-                        false,
-                        Some(box_r.w - 24.0),
-                    );
-                    cur_y += preview_block_h + 14.0;
+                    y += list_h + GAP;
+                } else if let Some((words, color)) = says {
+                    cr.draw_text_vcentered(words, d.x, y + line * 0.5, m.size, color, false, Some(d.w));
+                    y += line + GAP;
                 }
 
-                // Field 1: Save directory
-                cr.draw_text("保存目录", mx + 20.0, cur_y, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp1 = Rect::new(mx + 20.0, cur_y + 22.0, mw - 104.0, 34.0);
-                self.draw_input_box(cr, inp1, save_dir, "~/Downloads", *focus == 1, theme);
-                self.push_hit(inp1, HitAction::ModalFocus(1), CursorShape::Text);
+                let browse_w = button_w(cr, "浏览", theme);
+                let r = Rect::new(d.x, y, d.w - browse_w - 8.0, field_h);
+                self.push_hit(r, HitAction::ModalFocus(1), CursorShape::Text);
+                draw_field(cr, r, m.item, save_dir, *focus == 1, &FieldLook { hint: "保存目录", icon: Some(Icon::Folder), ..FieldLook::default() }, theme);
+                self.button(cr, Rect::new(r.x + r.w + 8.0, y, browse_w, field_h), "浏览", Look::Plain, HitAction::ModalBrowseDir, theme);
 
-                let dir_r = Rect::new(inp1.x + inp1.w + 8.0, inp1.y, 56.0, 34.0);
-                self.draw_button(cr, dir_r, "浏览", false, false, theme);
-                self.push_hit(dir_r, HitAction::ModalBrowseDir, CursorShape::Pointer);
-
-                // Bottom buttons
-                let has_error = preview_error.is_some();
-                let ok_label = if *preview_loading {
-                    "直接下载"
-                } else if has_error {
-                    "解析失败"
+                let ok = if *preview_loading {
+                    ("直接下载", Look::Main, HitAction::ModalConfirm)
+                } else if preview_error.is_some() {
+                    ("解析失败", Look::Off, HitAction::None)
                 } else if files.is_empty() {
-                    "解析文件"
+                    ("解析文件", Look::Main, HitAction::ModalConfirm)
                 } else {
-                    "开始下载"
+                    ("开始下载", Look::Main, HitAction::ModalConfirm)
                 };
-                let ok_r = Rect::new(mx + mw - 108.0, my + mh - 48.0, 88.0, 34.0);
-                let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
-                if has_error {
-                    cr.fill_rounded_rect(ok_r.x, ok_r.y, ok_r.w, ok_r.h, 7.0, theme.card);
-                    cr.stroke_rounded_rect(ok_r.x + 0.5, ok_r.y + 0.5, ok_r.w - 1.0, ok_r.h - 1.0, 7.0, 1.0, theme.border_subtle);
-                    cr.draw_text_centered(ok_label, ok_r.x + ok_r.w * 0.5, ok_r.y + ok_r.h * 0.5, &theme.font_family, 13.0, theme.text_muted, false);
-                } else {
-                    self.draw_button(cr, ok_r, ok_label, true, false, theme);
-                    self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
-                }
+                self.answers(cr, &d, vec![("取消", Look::Plain, HitAction::ModalCancel), ok], theme);
             }
-            Modal::Delete {
-                name,
-                delete_files,
-                ..
-            } => {
-                let mw = 440.0_f64.min(w - 32.0);
-                let mh = 196.0;
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "移除任务", theme);
-
-                cr.draw_text(
-                    name,
-                    mx + 20.0,
-                    my + 58.0,
-                    &theme.font_family,
-                    13.0,
-                    theme.text,
-                    true,
-                    Some(mw - 40.0),
-                );
-                let cb_r = Rect::new(mx + 20.0, my + 94.0, mw - 40.0, 26.0);
-                self.draw_checkbox(cr, cb_r.x, cb_r.y + 5.0, *delete_files, "同时删除本地文件", theme);
-                self.push_hit(cb_r, HitAction::ModalToggleBool, CursorShape::Pointer);
-
-                let ok_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(
-                    cr,
-                    ok_r,
-                    if *delete_files { "删除" } else { "移除" },
-                    !*delete_files,
-                    *delete_files,
-                    theme,
-                );
-                self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
-                self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
+            Modal::Delete { name, delete_files, .. } => {
+                let d = self.dialog(cr, w, h, 460.0, line + GAP + CHECK, "移除任务？", theme);
+                cr.draw_text_vcentered(name, d.x, d.y + line * 0.5, m.size, theme.dim, false, Some(d.w));
+                self.check(cr, d.x, d.y + line + GAP, *delete_files, "同时删除本地文件", theme);
+                let ok = if *delete_files { ("删除", Look::Danger, HitAction::ModalConfirm) } else { ("移除", Look::Main, HitAction::ModalConfirm) };
+                self.answers(cr, &d, vec![("取消", Look::Plain, HitAction::ModalCancel), ok], theme);
             }
             Modal::CloseConfirm { remember } => {
-                let mw = 450.0_f64.min(w - 32.0);
-                let mh = 196.0;
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "有任务正在运行", theme);
-
-                cr.draw_text(
-                    "可最小化到托盘继续下载，或直接退出。",
-                    mx + 20.0,
-                    my + 58.0,
-                    &theme.font_family,
-                    13.0,
-                    theme.text_dim,
-                    false,
-                    Some(mw - 40.0),
+                let d = self.dialog(cr, w, h, 460.0, line + GAP + CHECK, "有任务正在运行", theme);
+                cr.draw_text_vcentered("可以最小化到托盘继续下载，或直接退出。", d.x, d.y + line * 0.5, m.size, theme.dim, false, Some(d.w));
+                self.check(cr, d.x, d.y + line + GAP, *remember, "记住选择", theme);
+                self.answers(
+                    cr,
+                    &d,
+                    vec![
+                        ("取消", Look::Plain, HitAction::ModalCancel),
+                        ("退出", Look::Plain, HitAction::ModalSecondary),
+                        ("最小化到托盘", Look::Main, HitAction::ModalConfirm),
+                    ],
+                    theme,
                 );
-                let cb_r = Rect::new(mx + 20.0, my + 96.0, 180.0, 24.0);
-                self.draw_checkbox(cr, cb_r.x, cb_r.y + 4.0, *remember, "记住选择", theme);
-                self.push_hit(cb_r, HitAction::ModalToggleBool, CursorShape::Pointer);
-
-                let tray_r = Rect::new(mx + mw - 132.0, my + mh - 48.0, 112.0, 34.0);
-                let quit_r = Rect::new(tray_r.x - 84.0, tray_r.y, 76.0, 34.0);
-                let cancel_r = Rect::new(quit_r.x - 76.0, tray_r.y, 68.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(cr, quit_r, "退出", false, true, theme);
-                self.draw_button(cr, tray_r, "最小化到托盘", true, false, theme);
-                self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
-                self.push_hit(quit_r, HitAction::ModalSecondary, CursorShape::Pointer);
-                self.push_hit(tray_r, HitAction::ModalConfirm, CursorShape::Pointer);
             }
-            Modal::Settings {
-                download_dir,
-                down_limit,
-                up_limit,
-                alt_down_limit,
-                alt_up_limit,
-                close_action,
-                focus,
-            } => {
-                let mw = 520.0_f64.min(w - 32.0);
-                let mh = 376.0;
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "设置", theme);
+            Modal::Settings { download_dir, down_limit, up_limit, alt_down_limit, alt_up_limit, close_action, focus } => {
+                const BETWEEN: f64 = 8.0;
+                let d = self.dialog(cr, w, h, 540.0, field_h * 4.0 + BETWEEN * 3.0, "设置", theme);
+                let labels = ["下载目录", "限速", "限速模式", "关闭窗口时"];
+                let label_w = labels.iter().map(|l| cr.measure_text(l, m.size, false).0).fold(0.0, f64::max) + 18.0;
+                let y = |i: usize| d.y + i as f64 * (field_h + BETWEEN);
+                for (i, l) in labels.iter().enumerate() {
+                    cr.draw_text_vcentered(l, d.x, y(i) + field_h * 0.5, m.size, theme.text, false, None);
+                }
+                let (x, wide) = (d.x + label_w, d.w - label_w);
 
-                cr.draw_text("默认下载目录", mx + 20.0, my + 54.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp0 = Rect::new(mx + 20.0, my + 74.0, mw - 104.0, 32.0);
-                self.draw_input_box(cr, inp0, download_dir, "~/Downloads", *focus == 0, theme);
-                self.push_hit(inp0, HitAction::ModalFocus(0), CursorShape::Text);
+                let browse_w = button_w(cr, "浏览", theme);
+                let r = Rect::new(x, y(0), wide - browse_w - 8.0, field_h);
+                self.push_hit(r, HitAction::ModalFocus(0), CursorShape::Text);
+                draw_field(cr, r, m.item, download_dir, *focus == 0, &FieldLook { hint: "~/Downloads", ..FieldLook::default() }, theme);
+                self.button(cr, Rect::new(r.x + r.w + 8.0, r.y, browse_w, field_h), "浏览", Look::Plain, HitAction::ModalBrowseDir, theme);
 
-                let dir_r = Rect::new(inp0.x + inp0.w + 8.0, inp0.y, 56.0, 32.0);
-                self.draw_button(cr, dir_r, "浏览", false, false, theme);
-                self.push_hit(dir_r, HitAction::ModalBrowseDir, CursorShape::Pointer);
-
-                let half_w = (mw - 52.0) * 0.5;
-                cr.draw_text("下载限速 (KB/s，0 为不限)", mx + 20.0, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp1 = Rect::new(mx + 20.0, my + 140.0, half_w, 32.0);
-                self.draw_input_box(cr, inp1, down_limit, "0", *focus == 1, theme);
-                self.push_hit(inp1, HitAction::ModalFocus(1), CursorShape::Text);
-
-                cr.draw_text("上传限速 (KB/s，0 为不限)", mx + 32.0 + half_w, my + 120.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp2 = Rect::new(mx + 32.0 + half_w, my + 140.0, half_w, 32.0);
-                self.draw_input_box(cr, inp2, up_limit, "0", *focus == 2, theme);
-                self.push_hit(inp2, HitAction::ModalFocus(2), CursorShape::Text);
-
-                cr.draw_text("限速模式下载 (KB/s)", mx + 20.0, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp3 = Rect::new(mx + 20.0, my + 206.0, half_w, 32.0);
-                self.draw_input_box(cr, inp3, alt_down_limit, "512", *focus == 3, theme);
-                self.push_hit(inp3, HitAction::ModalFocus(3), CursorShape::Text);
-
-                cr.draw_text("限速模式上传 (KB/s)", mx + 32.0 + half_w, my + 186.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let inp4 = Rect::new(mx + 32.0 + half_w, my + 206.0, half_w, 32.0);
-                self.draw_input_box(cr, inp4, alt_up_limit, "128", *focus == 4, theme);
-                self.push_hit(inp4, HitAction::ModalFocus(4), CursorShape::Text);
-
-                // Close behavior selector
-                cr.draw_text("关闭时", mx + 20.0, my + 252.0, &theme.font_family, 12.5, theme.text_dim, false, None);
-                let opts = [
-                    (CloseAction::Ask, "每次询问"),
-                    (CloseAction::MinimizeToTray, "最小化到托盘"),
-                    (CloseAction::Quit, "直接退出"),
-                ];
-                let seg_w = (mw - 56.0) / 3.0;
-                for (i, (act, label)) in opts.iter().enumerate() {
-                    let r = Rect::new(mx + 20.0 + i as f64 * (seg_w + 8.0), my + 274.0, seg_w, 32.0);
-                    let active = *close_action == *act;
-                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, if active { theme.active_bg } else { theme.card });
-                    cr.stroke_rounded_rect(
-                        r.x + 0.5,
-                        r.y + 0.5,
-                        r.w - 1.0,
-                        r.h - 1.0,
-                        7.0,
-                        1.0,
-                        if active { theme.accent } else { theme.border_subtle },
-                    );
-                    cr.draw_text_centered(
-                        label,
-                        r.x + r.w * 0.5,
-                        r.y + r.h * 0.5,
-                        &theme.font_family,
-                        12.0,
-                        if active { theme.accent } else { theme.text_dim },
-                        active,
-                    );
-                    self.push_hit(r, HitAction::ModalSetCloseAction(*act), CursorShape::Pointer);
+                let half = (wide - 8.0) * 0.5;
+                for (i, (field, icon)) in
+                    [(down_limit, Icon::Down), (up_limit, Icon::Up), (alt_down_limit, Icon::Down), (alt_up_limit, Icon::Up)].into_iter().enumerate()
+                {
+                    let r = Rect::new(x + (i % 2) as f64 * (half + 8.0), y(1 + i / 2), half, field_h);
+                    let after = if field.value.trim().parse::<u32>().unwrap_or(0) == 0 { "不限" } else { "KB/s" };
+                    self.push_hit(r, HitAction::ModalFocus(i + 1), CursorShape::Text);
+                    draw_field(cr, r, m.item, field, *focus == i + 1, &FieldLook { hint: "0", icon: Some(icon), keep: 0.0, after }, theme);
                 }
 
-                let ok_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                let cancel_r = Rect::new(ok_r.x - 84.0, ok_r.y, 76.0, 34.0);
-                self.draw_button(cr, cancel_r, "取消", false, false, theme);
-                self.draw_button(cr, ok_r, "保存", true, false, theme);
-                self.push_hit(cancel_r, HitAction::ModalCancel, CursorShape::Pointer);
-                self.push_hit(ok_r, HitAction::ModalConfirm, CursorShape::Pointer);
+                let choices = [(CloseAction::Ask, "每次询问"), (CloseAction::MinimizeToTray, "最小化到托盘"), (CloseAction::Quit, "直接退出")];
+                // As wide as their words need, and the rest shared.
+                let words = choices.map(|(_, l)| cr.measure_text(l, m.size, false).0);
+                let spare = ((wide - 16.0 - words.iter().sum::<f64>()) / 3.0).max(0.0);
+                let mut at = x;
+                for ((action, label), word) in choices.into_iter().zip(words) {
+                    let r = Rect::new(at, y(3), word + spare, field_h);
+                    let look = if *close_action == action { Look::Main } else { Look::Plain };
+                    self.button(cr, r, label, look, HitAction::ModalSetCloseAction(action), theme);
+                    at += r.w + 8.0;
+                }
+                self.answers(cr, &d, vec![("取消", Look::Plain, HitAction::ModalCancel), ("保存", Look::Main, HitAction::ModalConfirm)], theme);
             }
             Modal::Shortcuts => {
-                let mw = 420.0_f64.min(w - 32.0);
-                let rows = [
-                    ("Ctrl + O", "添加任务"),
-                    ("Ctrl + V", "粘贴磁力链接"),
-                    ("/", "搜索任务"),
-                    ("Space", "暂停 / 继续选中任务"),
-                    ("I", "显示 / 隐藏详情"),
-                    ("Delete", "移除选中任务"),
-                    ("Ctrl + ,", "打开设置"),
-                    ("F1", "查看快捷键"),
-                    ("Esc", "关闭弹窗或菜单"),
-                    ("Ctrl + Q", "退出"),
+                let keys = [
+                    ("添加任务", "Ctrl+O"),
+                    ("粘贴磁力链接", "Ctrl+V"),
+                    ("搜索任务", "/"),
+                    ("暂停 / 继续", "空格"),
+                    ("显示 / 隐藏详情", "I"),
+                    ("移除任务", "Delete"),
+                    ("设置", "Ctrl+,"),
+                    ("快捷键", "F1"),
+                    ("关闭弹窗或菜单", "Esc"),
+                    ("退出", "Ctrl+Q"),
                 ];
-                let row_h = 28.0;
-                let mh = 114.0 + rows.len() as f64 * row_h;
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "快捷键", theme);
-
-                for (i, (key, desc)) in rows.iter().enumerate() {
-                    let cy = my + 66.0 + i as f64 * row_h;
-                    cr.draw_text_vcentered(desc, mx + 20.0, cy, &theme.font_family, 13.0, theme.text, false, None);
-                    let (kw, _) = cr.measure_text(key, &theme.font_family, 12.0, false);
-                    let kr = Rect::new(mx + mw - kw - 36.0, cy - 11.0, kw + 16.0, 22.0);
-                    cr.fill_rounded_rect(kr.x, kr.y, kr.w, kr.h, 5.0, theme.card);
-                    cr.stroke_rounded_rect(kr.x + 0.5, kr.y + 0.5, kr.w - 1.0, kr.h - 1.0, 5.0, 1.0, theme.border_subtle);
-                    cr.draw_text_centered(key, kr.x + kr.w * 0.5, kr.y + kr.h * 0.5, &theme.font_family, 12.0, theme.text_dim, false);
+                let row_h = line + 13.0;
+                let each = keys.len().div_ceil(2);
+                let d = self.dialog(cr, w, h, 580.0, each as f64 * row_h, "快捷键", theme);
+                let wide = (d.w - 32.0) * 0.5;
+                for (i, (what, key)) in keys.iter().enumerate() {
+                    let x = d.x + (i / each) as f64 * (wide + 32.0);
+                    let cy = d.y + ((i % each) as f64 + 0.5) * row_h;
+                    let key_w = cr.measure_text(key, m.small, false).0 + 16.0;
+                    let r = Rect::new(x + wide - key_w, cy - (m.line(m.small) + 7.0) * 0.5, key_w, m.line(m.small) + 7.0);
+                    cr.draw_text_vcentered(what, x, cy, m.size, theme.text, false, Some(wide - key_w - 8.0));
+                    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, theme.field);
+                    cr.draw_text_centered(key, r.x + r.w * 0.5, cy, m.small, theme.text, false);
                 }
-
-                let close_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                self.draw_button(cr, close_r, "关闭", false, false, theme);
-                self.push_hit(close_r, HitAction::ModalCancel, CursorShape::Pointer);
+                self.answers(cr, &d, vec![("关闭", Look::Main, HitAction::ModalCancel)], theme);
             }
             Modal::About => {
-                let mw = 380.0_f64.min(w - 32.0);
-                let mh = 236.0;
-                let mx = (w - mw) * 0.5;
-                let my = (h - mh) * 0.5 + lift;
-                self.draw_modal_shell(cr, mx, my, mw, mh, "关于 种子下载器", theme);
-
-                let cx = mx + mw * 0.5;
-                cr.fill_rounded_rect(cx - 24.0, my + 56.0, 48.0, 48.0, 12.0, theme.card);
-                cr.stroke_rounded_rect(cx - 23.5, my + 56.5, 47.0, 47.0, 12.0, 1.0, theme.border_subtle);
-                draw_down_arrow(cr, cx, my + 80.0, 11.0, theme.accent);
-
-                let ver = format!("种子下载器  {}", env!("CARGO_PKG_VERSION"));
-                cr.draw_text_centered(&ver, cx, my + 124.0, &theme.font_family, 14.5, theme.text, true);
-                cr.draw_text_centered(
-                    "轻量、极速的 Wayland 原生 BitTorrent 客户端",
-                    cx,
-                    my + 148.0,
-                    &theme.font_family,
-                    12.5,
-                    theme.text_dim,
-                    false,
-                );
-                cr.draw_text_centered(
-                    "纯 Rust · MIT 许可证",
-                    cx,
-                    my + 170.0,
-                    &theme.font_family,
-                    12.0,
-                    theme.text_muted,
-                    false,
-                );
-
-                let close_r = Rect::new(mx + mw - 96.0, my + mh - 48.0, 76.0, 34.0);
-                self.draw_button(cr, close_r, "关闭", false, false, theme);
-                self.push_hit(close_r, HitAction::ModalCancel, CursorShape::Pointer);
+                let (title, small) = (m.size * 1.2, m.line(m.small));
+                let d = self.dialog(cr, w, h, 360.0, 64.0 + 12.0 + m.line(title) + 4.0 + small + 10.0 + line, "关于种子下载器", theme);
+                let cx = d.x + d.w * 0.5;
+                cr.fill_rounded_rect(cx - 32.0, d.y, 64.0, 64.0, m.outer, theme.field);
+                icons::draw(cr, Icon::Down, cx, d.y + 32.0, 38.0, theme.accent);
+                let mut y = d.y + 76.0;
+                cr.draw_text_centered("种子下载器", cx, y + m.line(title) * 0.5, title, theme.text, true);
+                y += m.line(title) + 4.0;
+                cr.draw_text_centered(concat!("v", env!("CARGO_PKG_VERSION"), " · MIT 许可证"), cx, y + small * 0.5, m.small, theme.dim, false);
+                y += small + 10.0;
+                cr.draw_text_centered("由 Rust 编写的极简 BT 下载工具", cx, y + line * 0.5, m.size, theme.text, false);
+                self.answers(cr, &d, vec![("关闭", Look::Main, HitAction::ModalCancel)], theme);
             }
         }
     }
 
-    fn draw_modal_shell(&mut self, cr: &Context, x: f64, y: f64, w: f64, h: f64, title: &str, theme: &Theme) {
-        cr.shadow(x, y, w, h, 14.0, 22.0, if theme.dark { 160 } else { 70 });
-        cr.fill_rounded_rect(x, y, w, h, 14.0, theme.surface);
-        cr.stroke_rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 14.0, 1.0, theme.border);
-        cr.draw_text(title, x + 20.0, y + 18.0, &theme.font_family, 15.0, theme.text, true, Some(w - 40.0));
-        // Swallow clicks inside modal body
-        self.push_hit(Rect::new(x, y, w, h), HitAction::None, CursorShape::Default);
+    /// The ground of a dialog and its title. Returns the room for what's in it, `body` high.
+    #[allow(clippy::too_many_arguments)]
+    fn dialog(&mut self, cr: &Context, w: f64, h: f64, wide: f64, body: f64, title: &str, theme: &Theme) -> Rect {
+        let m = &theme.m;
+        let (dw, dh) = (wide.min(w - 16.0), dialog_h(theme, body));
+        // The title stays in sight if nothing else does.
+        let r = Rect::new((w - dw) * 0.5, ((h - dh) * 0.5).max(8.0), dw, dh);
+        draw_floating(cr, r, m.outer, 40.0, theme);
+        self.push_hit(r, HitAction::None, CursorShape::Default);
+        let line = m.line(m.size);
+        cr.draw_text_vcentered(title, r.x + DIALOG_PAD, r.y + DIALOG_PAD + line * 0.5, m.size, theme.text, true, Some(r.w - DIALOG_PAD * 2.0));
+        Rect::new(r.x + DIALOG_PAD, r.y + DIALOG_PAD + line + GAP, r.w - DIALOG_PAD * 2.0, body)
     }
 
-    fn draw_input_box(
-        &self,
-        cr: &Context,
-        r: Rect,
-        field: &TextField,
-        placeholder: &str,
-        focused: bool,
-        theme: &Theme,
-    ) {
-        cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, theme.input_bg);
-        cr.stroke_rounded_rect(
-            r.x + 0.5,
-            r.y + 0.5,
-            r.w - 1.0,
-            r.h - 1.0,
-            7.0,
-            if focused { 1.5 } else { 1.0 },
-            if focused { theme.accent } else { theme.border },
-        );
-        let text = field.display_text();
-        if text.is_empty() {
-            if !focused {
-                cr.draw_text_vcentered(
-                    placeholder,
-                    r.x + 10.0,
-                    r.y + r.h * 0.5,
-                    &theme.font_family,
-                    13.0,
-                    theme.text_muted,
-                    false,
-                    Some(r.w - 20.0),
-                );
-            }
-        } else {
-            if focused && field.selected_all {
-                let (tw, _) = cr.measure_text(&text, &theme.font_family, 13.0, false);
-                let sel_w = tw.min(r.w - 20.0);
-                cr.fill_rounded_rect(
-                    r.x + 8.0,
-                    r.y + 6.0,
-                    sel_w + 4.0,
-                    r.h - 12.0,
-                    3.0,
-                    theme.accent.with_alpha(72),
-                );
-            }
-            cr.draw_text_vcentered(
-                &text,
-                r.x + 10.0,
-                r.y + r.h * 0.5,
-                &theme.font_family,
-                13.0,
-                theme.text,
-                false,
-                Some(r.w - 20.0),
-            );
-        }
-        if focused && !field.selected_all {
-            let (tw, _) = if text.is_empty() {
-                (0.0, 0.0)
-            } else {
-                cr.measure_text(&text, &theme.font_family, 13.0, false)
-            };
-            let caret_x = (r.x + 10.0 + tw + 1.0).min(r.x + r.w - 9.0);
-            let caret_h = 15.0;
-            cr.fill_rect(caret_x, r.y + (r.h - caret_h) * 0.5, 1.5, caret_h, theme.accent);
+    /// The buttons below a dialog's body, from the right.
+    fn answers(&mut self, cr: &Context, body: &Rect, buttons: Vec<(&str, Look, HitAction)>, theme: &Theme) {
+        let mut right = body.x + body.w;
+        for (label, look, action) in buttons.into_iter().rev() {
+            let wide = button_w(cr, label, theme);
+            let r = Rect::new(right - wide, body.y + body.h + GAP, wide, theme.m.high(36.0));
+            self.button(cr, r, label, look, action, theme);
+            right = r.x - 8.0;
         }
     }
 
-    fn draw_checkbox(&self, cr: &Context, x: f64, y: f64, checked: bool, label: &str, theme: &Theme) {
-        if checked {
-            cr.fill_rounded_rect(x, y, 16.0, 16.0, 4.0, theme.accent);
-            draw_checkmark(cr, x + 8.0, y + 8.0, 8.5, theme.accent_fg);
-        } else {
-            cr.stroke_rounded_rect(x + 0.5, y + 0.5, 15.0, 15.0, 4.0, 1.3, theme.text_muted);
-        }
-        cr.draw_text_vcentered(label, x + 24.0, y + 8.0, &theme.font_family, 13.0, theme.text, false, None);
-    }
-
-    fn draw_button(&self, cr: &Context, r: Rect, label: &str, primary: bool, danger: bool, theme: &Theme) {
-        let hov = r.contains(self.mouse_x, self.mouse_y);
-        let (bg, fg) = if danger {
-            (
-                if hov { blend(theme.danger, Rgba::rgb(255, 255, 255), 0.12) } else { theme.danger },
-                Rgba::rgb(255, 255, 255),
-            )
-        } else if primary {
-            (
-                if hov { blend(theme.accent, theme.accent_fg, 0.12) } else { theme.accent },
-                theme.accent_fg,
-            )
-        } else {
-            (if hov { theme.hover } else { theme.card }, theme.text)
+    fn button(&mut self, cr: &Context, r: Rect, label: &str, look: Look, action: HitAction, theme: &Theme) {
+        let m = &theme.m;
+        let (ground, color, light) = match look {
+            Look::Plain => (theme.field, theme.text, theme.text.with_alpha(18)),
+            Look::Main => (theme.accent, theme.accent_fg, theme.view.with_alpha(38)),
+            // Red words on a plain button: clearly the dangerous one, without inviting the click.
+            Look::Danger => (theme.field, theme.danger, theme.danger.with_alpha(51)),
+            Look::Off => (theme.field, theme.off, Rgba(0, 0, 0, 0)),
         };
-        cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0, bg);
-        if !primary && !danger {
-            cr.stroke_rounded_rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, 8.0, 1.0, theme.border_subtle);
+        cr.fill_rounded_rect(r.x, r.y, r.w, r.h, m.item, ground);
+        if self.hot(r) {
+            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, m.item, light);
         }
-        cr.draw_text_centered(
-            label,
-            r.x + r.w * 0.5,
-            r.y + r.h * 0.5,
-            &theme.font_family,
-            12.5,
-            fg,
-            primary || danger,
-        );
+        cr.draw_text_centered(label, r.x + r.w * 0.5, r.y + r.h * 0.5, m.size, color, false);
+        if look != Look::Off {
+            self.push_hit(r, action, CursorShape::Pointer);
+        }
+    }
+
+    fn check(&mut self, cr: &Context, x: f64, y: f64, on: bool, label: &str, theme: &Theme) {
+        let size = theme.m.size;
+        draw_check(cr, Rect::new(x, y, CHECK, CHECK), if on { CheckState::Checked } else { CheckState::Unchecked }, theme);
+        cr.draw_text_vcentered(label, x + CHECK + 10.0, y + CHECK * 0.5, size, theme.text, false, None);
+        let wide = CHECK + 10.0 + cr.measure_text(label, size, false).0;
+        self.push_hit(Rect::new(x, y - 4.0, wide, CHECK + 8.0), HitAction::ModalToggleBool, CursorShape::Pointer);
     }
 }
 
-fn draw_down_arrow(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(2.0);
-    cr.set_round_caps();
-    cr.new_path();
-    cr.move_to(cx, cy - r);
-    cr.line_to(cx, cy + r);
-    cr.move_to(cx - r * 0.7, cy + r * 0.3);
-    cr.line_to(cx, cy + r);
-    cr.line_to(cx + r * 0.7, cy + r * 0.3);
-    cr.stroke();
-    cr.restore();
+// The numbers that aren't the user's to set. Lengths are in points.
+
+/// Between the window's edge and its cards, and between those.
+const PAD: f64 = 8.0;
+/// Inside of a card, around its rows.
+const LIST_PAD: f64 = 4.0;
+/// In a dialog: around everything, and between its parts.
+const DIALOG_PAD: f64 = 22.0;
+const GAP: f64 = 14.0;
+const CHECK: f64 = 20.0;
+const ROW_PAD: f64 = 10.0;
+const ROW_GAP: f64 = 2.0;
+const BAR_H: f64 = 5.0;
+const MENU_PAD: f64 = 6.0;
+const MENU_LINE: f64 = 9.0;
+const MENU_SHADOW: f64 = 24.0;
+/// A menu that closes gets this small while it fades, and takes this long.
+const MENU_LEAVES_AT: f32 = 0.95;
+const MENU_LEAVES_IN: f32 = 0.12;
+
+fn header_h(theme: &Theme) -> f64 {
+    theme.m.high(38.0) + PAD * 2.0
+}
+fn status_h(theme: &Theme) -> f64 {
+    (theme.m.line(theme.m.small) + 10.0).max(30.0)
+}
+fn inspector_h(theme: &Theme) -> f64 {
+    theme.m.high(30.0) + tree_row_h(theme) * 4.0 + 14.0
+}
+fn row_h(theme: &Theme) -> f64 {
+    let m = &theme.m;
+    ROW_PAD * 2.0 + m.line(m.size) + 7.0 + BAR_H + 7.0 + m.line(m.small)
+}
+fn tree_row_h(theme: &Theme) -> f64 {
+    theme.m.high(30.0)
+}
+/// How high a dialog is around a body this high.
+fn dialog_h(theme: &Theme, body: f64) -> f64 {
+    DIALOG_PAD * 2.0 + theme.m.line(theme.m.size) + GAP + body + GAP + theme.m.high(36.0)
+}
+fn button_w(cr: &Context, label: &str, theme: &Theme) -> f64 {
+    (cr.measure_text(label, theme.m.size, false).0 + 36.0).ceil()
 }
 
-fn draw_pause_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.fill_rounded_rect(cx - r * 0.85, cy - r, r * 0.55, r * 2.0, 1.5, col);
-    cr.fill_rounded_rect(cx + r * 0.3, cy - r, r * 0.55, r * 2.0, 1.5, col);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Plain,
+    Main,
+    Danger,
+    Off,
 }
 
-fn blend(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let f = |x: u8, y: u8| ((x as f32) * (1.0 - t) + (y as f32) * t).round().clamp(0.0, 255.0) as u8;
-    Rgba(f(a.0, b.0), f(a.1, b.1), f(a.2, b.2), a.3)
+#[derive(Clone, PartialEq)]
+enum OpenMenu {
+    Context(ContextMenu),
+    Main,
 }
 
-
-fn draw_play_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.new_path();
-    cr.move_to(cx - r * 0.65, cy - r * 0.9);
-    cr.line_to(cx + r * 0.95, cy);
-    cr.line_to(cx - r * 0.65, cy + r * 0.9);
-    cr.close_path();
-    cr.fill();
-    cr.restore();
+struct MenuLayout {
+    rect: Rect,
+    /// The place it opened from, which it shrinks to.
+    at: (f64, f64),
+    item_h: f64,
+    entries: Vec<MenuEntry>,
 }
 
-fn draw_info_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.4);
-    cr.new_path();
-    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
-    cr.stroke();
-    // Dot
-    cr.new_path();
-    cr.arc(cx, cy - r * 0.42, 0.9, 0.0, std::f64::consts::TAU);
-    cr.fill();
-    // Stem
-    cr.set_round_caps();
-    cr.new_path();
-    cr.move_to(cx, cy - r * 0.05);
-    cr.line_to(cx, cy + r * 0.48);
-    cr.stroke();
-    cr.restore();
+enum MenuEntry {
+    Item { icon: Icon, label: &'static str, hint: &'static str, action: HitAction, ticked: bool, danger: bool },
+    Line,
 }
 
-fn draw_menu_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.65);
-    cr.set_round_caps();
-    let half_w = r * 1.05;
-    let gap = r * 0.72;
-    for dy in [-gap, 0.0, gap] {
-        cr.new_path();
-        cr.move_to(cx - half_w, cy + dy);
-        cr.line_to(cx + half_w, cy + dy);
-        cr.stroke();
+struct Leaving {
+    picture: Layer,
+    at: (f64, f64),
+    t: f32,
+}
+
+fn draw_card(cr: &Context, r: Rect, theme: &Theme) {
+    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, theme.m.card, theme.view);
+    if let Some(c) = theme.card_edge {
+        cr.border(r.x, r.y, r.w, r.h, theme.m.card, 1.0, c);
     }
-    cr.restore();
 }
 
-fn draw_folder_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.4);
-    cr.set_round_caps();
-    cr.new_path();
-    cr.move_to(cx - r, cy - r * 0.72);
-    cr.line_to(cx - r * 0.25, cy - r * 0.72);
-    cr.line_to(cx, cy - r * 0.42);
-    cr.line_to(cx + r, cy - r * 0.42);
-    cr.line_to(cx + r, cy + r * 0.72);
-    cr.line_to(cx - r, cy + r * 0.72);
-    cr.close_path();
-    cr.stroke();
-    cr.restore();
+/// The ground of menus, dialogs and notes.
+fn draw_floating(cr: &Context, r: Rect, radius: f64, shadow: f64, theme: &Theme) {
+    cr.shadow(r.x, r.y, r.w, r.h, radius, shadow);
+    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.menu);
+    cr.border(r.x, r.y, r.w, r.h, radius, 1.0, theme.edge);
 }
 
-fn draw_close_icon(cr: &Context, cx: f64, cy: f64, r: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.6);
-    cr.set_round_caps();
-    cr.new_path();
-    cr.move_to(cx - r, cy - r);
-    cr.line_to(cx + r, cy + r);
-    cr.move_to(cx + r, cy - r);
-    cr.line_to(cx - r, cy + r);
-    cr.stroke();
-    cr.restore();
+/// What's in a field besides its text.
+#[derive(Default)]
+struct FieldLook {
+    hint: &'static str,
+    icon: Option<Icon>,
+    /// Room for something at its end.
+    keep: f64,
+    /// Said at its end.
+    after: &'static str,
+}
+
+fn draw_field(cr: &Context, r: Rect, radius: f64, field: &TextField, focused: bool, look: &FieldLook, theme: &Theme) {
+    let m = &theme.m;
+    let cy = r.y + r.h * 0.5;
+    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.field);
+    let mut x = r.x + 12.0;
+    if let Some(icon) = look.icon {
+        icons::draw(cr, icon, x + 8.0, cy, 16.0, theme.dim);
+        x += 24.0;
+    }
+    let mut right = r.x + r.w - 12.0 - look.keep;
+    if !look.after.is_empty() {
+        let wide = cr.measure_text(look.after, m.small, false).0;
+        cr.draw_text_vcentered(look.after, right - wide, cy, m.small, theme.dim, false, None);
+        right -= wide + 8.0;
+    }
+    let room = (right - x).max(1.0);
+    let text = field.display_text();
+    if text.is_empty() {
+        cr.draw_text_vcentered(look.hint, x, cy, m.size, theme.dim, false, Some(room));
+        if focused {
+            cr.fill_rect(x, cy - 8.5, 1.5, 17.0, theme.accent);
+        }
+        return;
+    }
+    let wide = cr.measure_text(&text, m.size, false).0.min(room);
+    if focused && field.selected_all {
+        cr.fill_rounded_rect(x - 2.0, r.y + 7.0, wide + 4.0, r.h - 14.0, 4.0, theme.accent.with_alpha(89));
+    }
+    cr.draw_text_vcentered(&text, x, cy, m.size, theme.text, false, Some(room));
+    if focused && !field.selected_all {
+        cr.fill_rect(x + wide + 1.0, cy - 8.5, 1.5, 17.0, theme.accent);
+    }
+}
+
+fn draw_check(cr: &Context, r: Rect, state: CheckState, theme: &Theme) {
+    let radius = r.w / 3.2;
+    let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+    if state == CheckState::Unchecked {
+        cr.border(r.x, r.y, r.w, r.h, radius, 1.5, theme.off);
+        return;
+    }
+    cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.accent);
+    if state == CheckState::Checked {
+        icons::draw(cr, Icon::Tick, cx, cy, r.w * 0.8, theme.accent_fg);
+    } else {
+        cr.fill_rounded_rect(cx - r.w * 0.25, cy - 1.0, r.w * 0.5, 2.0, 1.0, theme.accent_fg);
+    }
+}
+
+/// The handle alone, `shown` strong.
+fn draw_scrollbar(cr: &Context, area: Rect, scroll: f64, total: f64, shown: f32, theme: &Theme) {
+    if total - area.h < 1.0 {
+        return;
+    }
+    let high = (area.h * area.h / total).clamp(36.0_f64.min(area.h), area.h);
+    let y = area.y + (scroll / (total - area.h)).clamp(0.0, 1.0) * (area.h - high);
+    let color = theme.text.with_alpha((255.0 * shown).round() as u8);
+    cr.fill_rounded_rect(area.x + area.w - 7.0, y + 3.0, 5.0, (high - 6.0).max(5.0), 2.5, color);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2913,82 +2085,6 @@ fn build_file_tree<'a>(
     let mut out = Vec::new();
     root.flatten("", 0, collapsed, &mut out);
     out
-}
-
-fn draw_tristate_checkbox(cr: &Context, cb: Rect, state: CheckState, theme: &Theme) {
-    match state {
-        CheckState::Checked => {
-            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent);
-            draw_checkmark(cr, cb.x + cb.w * 0.5, cb.y + cb.h * 0.5, 8.2, theme.accent_fg);
-        }
-        CheckState::Partial => {
-            cr.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 4.0, theme.accent.with_alpha(210));
-            cr.fill_rounded_rect(cb.x + 3.5, cb.y + cb.h * 0.5 - 0.9, cb.w - 7.0, 1.8, 0.9, theme.accent_fg);
-        }
-        CheckState::Unchecked => {
-            cr.stroke_rounded_rect(cb.x + 0.5, cb.y + 0.5, cb.w - 1.0, cb.h - 1.0, 4.0, 1.2, theme.text_muted);
-        }
-    }
-}
-
-fn draw_checkmark(cr: &Context, cx: f64, cy: f64, s: f64, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.9);
-    cr.set_round_caps();
-    cr.new_path();
-    cr.move_to(cx - s * 0.45, cy + s * 0.02);
-    cr.line_to(cx - s * 0.12, cy + s * 0.36);
-    cr.line_to(cx + s * 0.48, cy - s * 0.34);
-    cr.stroke();
-    cr.restore();
-}
-
-fn draw_chevron(cr: &Context, cx: f64, cy: f64, expanded: bool, col: Rgba) {
-    cr.save();
-    cr.set_color(col);
-    cr.set_line_width(1.5);
-    cr.set_round_caps();
-    cr.new_path();
-    if expanded {
-        cr.move_to(cx - 3.5, cy - 1.8);
-        cr.line_to(cx, cy + 2.0);
-        cr.line_to(cx + 3.5, cy - 1.8);
-    } else {
-        cr.move_to(cx - 1.8, cy - 3.5);
-        cr.line_to(cx + 2.0, cy);
-        cr.line_to(cx - 1.8, cy + 3.5);
-    }
-    cr.stroke();
-    cr.restore();
-}
-
-fn draw_thin_scrollbar(
-    cr: &Context,
-    x: f64,
-    track_y: f64,
-    track_h: f64,
-    scroll: f64,
-    total_h: f64,
-    active: bool,
-    theme: &Theme,
-) {
-    if total_h <= track_h || track_h <= 8.0 {
-        return;
-    }
-    let thumb_h = ((track_h / total_h) * track_h).clamp(24.0, track_h);
-    let max_s = (total_h - track_h).max(1.0);
-    let ratio = (scroll / max_s).clamp(0.0, 1.0);
-    let thumb_y = track_y + ratio * (track_h - thumb_h);
-    let w = if active { 6.0 } else { 5.0 };
-    let bx = if active { x - 0.5 } else { x };
-    cr.fill_rounded_rect(bx, track_y, w, track_h, w * 0.5, theme.border_subtle.with_alpha(if active { 140 } else { 95 }));
-    let thumb_col = if active {
-        theme.accent.with_alpha(220)
-    } else {
-        theme.text_muted.with_alpha(185)
-    };
-    cr.fill_rounded_rect(bx, thumb_y, w, thumb_h, w * 0.5, thumb_col);
 }
 
 fn fast_files_sig(files: &[crate::engine::TorrentFileEntry]) -> u64 {

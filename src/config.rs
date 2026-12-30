@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub window_width: u32,
     pub window_height: u32,
     pub show_inspector: bool,
+    /// Corners, spacing, text size and motion.
+    pub look: crate::look::LookConfig,
 }
 
 impl Default for AppConfig {
@@ -53,6 +55,7 @@ impl Default for AppConfig {
             window_width: 980,
             window_height: 640,
             show_inspector: false,
+            look: Default::default(),
         }
     }
 }

@@ -1,7 +1,9 @@
 mod config;
 mod engine;
 mod ffi;
+mod icons;
 mod ipc;
+mod look;
 mod theme;
 mod tray;
 mod ui;
@@ -15,11 +17,10 @@ use std::time::{Duration, Instant};
 use crate::config::{AppConfig, CloseAction};
 use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, TorrentPhase};
 use crate::ipc::{IpcCommand, IpcServer, WakeFd};
+use crate::look::Desktop;
 use crate::theme::Theme;
 use crate::tray::{TrayEvent, TrayHandle};
-use crate::ui::{
-    ContextMenu, FilterTab, HEADER_H, HitAction, INSPECTOR_H, InspectorTab, Modal, STATUS_H, UiState,
-};
+use crate::ui::{ContextMenu, FilterTab, HitAction, InspectorTab, Modal, UiState};
 use crate::wayland::{BTN_LEFT, BTN_RIGHT, CursorShape, Region, WaylandWindow, WlEvent};
 
 // XKB keysyms
@@ -110,7 +111,8 @@ fn main() {
     let wake_raw = wake.raw_fd();
 
     let mut cfg = AppConfig::load(&cfg_dir);
-    let mut theme = Theme::load();
+    let mut desktop = Desktop::known(&data_dir);
+    let mut theme = Theme::load(&cfg.look, &desktop);
     let mut ui = UiState::new(&cfg);
     let mut dirty = true;
     let mut window: Option<WaylandWindow> = if cli.minimized {
@@ -149,6 +151,20 @@ fn main() {
 
     let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
     let _tray = TrayHandle::spawn(tray_tx, wake_raw);
+
+    // It's only asked now, so that the window doesn't wait for it.
+    let (desktop_tx, desktop_rx) = mpsc::channel::<Desktop>();
+    let ask_desktop = {
+        let data_dir = data_dir.clone();
+        move |known: Desktop| {
+            let tx = desktop_tx.clone();
+            known.ask(data_dir.clone(), move |now| {
+                let _ = tx.send(now);
+                ipc::wake(wake_raw);
+            });
+        }
+    };
+    ask_desktop(desktop);
 
     let engine = EngineHandle::start(&cfg, data_dir, wake_raw).expect("启动 BT 引擎失败");
     if cli.targets.len() == 1 && !cli.minimized {
@@ -236,9 +252,18 @@ fn main() {
 
         if last_theme_check.elapsed() >= Duration::from_secs(2) {
             last_theme_check = Instant::now();
-            if theme.reload_if_changed() {
+            if theme.is_stale() {
+                theme = Theme::load(&cfg.look, &desktop);
+                // Who changes the colours often changes the rest too.
+                ask_desktop(desktop);
                 dirty = true;
             }
+        }
+
+        if let Some(now) = desktop_rx.try_iter().last() {
+            desktop = now;
+            theme = Theme::load(&cfg.look, &desktop);
+            dirty = true;
         }
 
         let snap = engine.snapshot();
@@ -262,7 +287,7 @@ fn main() {
         }
 
         if let Some(win) = window.as_mut() {
-            if ui.tick_animations(&snap) {
+            if ui.tick_animations(&snap, theme.m.motion) {
                 dirty = true;
             }
             if dirty && win.can_present() {
@@ -345,15 +370,9 @@ fn main() {
                             dirty = true;
                             continue;
                         }
-                        let win_h = win.height() as f64;
-                        let insp_h = if ui.inspector_open && ui.selected_id.is_some() {
-                            INSPECTOR_H
-                        } else {
-                            0.0
-                        };
-                        if insp_h > 0.0 && ui.mouse_y >= win_h - STATUS_H - insp_h {
+                        if ui.inspector_rect.contains(ui.mouse_x, ui.mouse_y) {
                             ui.inspector_scroll = (ui.inspector_scroll + dy * 2.5).max(0.0);
-                        } else if ui.mouse_y >= HEADER_H {
+                        } else {
                             ui.scroll_list_by(dy * 2.5);
                         }
                         dirty = true;
@@ -361,6 +380,7 @@ fn main() {
                     WlEvent::PointerButton { button, pressed: true } => {
                         if button == BTN_RIGHT {
                             if ui.modal.is_none() {
+                                ui.main_menu_open = false;
                                 if let Some(hit) = ui.hit_test(ui.mouse_x, ui.mouse_y).cloned() {
                                     if let HitAction::SelectTorrent(id)
                                     | HitAction::ToggleTorrentPause(id)

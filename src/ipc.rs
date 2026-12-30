@@ -12,6 +12,14 @@ pub enum IpcCommand {
     Quit,
 }
 
+/// Has the main loop look at once.
+pub fn wake(fd: i32) {
+    let val: u64 = 1;
+    unsafe {
+        libc::write(fd, (&val as *const u64).cast(), 8);
+    }
+}
+
 pub struct WakeFd {
     fd: OwnedFd,
 }
@@ -77,10 +85,7 @@ impl IpcServer {
                     for line in reader.lines().map_while(Result::ok) {
                         if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
                             let _ = tx.send(cmd);
-                            let val: u64 = 1;
-                            unsafe {
-                                libc::write(wake_raw_fd, (&val as *const u64).cast(), 8);
-                            }
+                            wake(wake_raw_fd);
                         }
                     }
                 }

@@ -1,15 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::File;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
 use memmap2::Mmap;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, PixmapMut, Rect as SkRect,
-    Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap,
+    PixmapMut, PixmapPaint, Rect as SkRect, Stroke, Transform,
 };
 
 use crate::theme::Rgba;
@@ -20,6 +20,8 @@ struct LoadedFont {
     _mmap: Mmap,
     ptr: (*const u8, usize),
     index: u32,
+    /// For a variable font: how bold it is to be.
+    weight: Option<f32>,
 }
 
 // SAFETY: `_mmap` is immutable read-only memory mapped for the lifetime of `OnceLock`.
@@ -27,22 +29,32 @@ unsafe impl Send for LoadedFont {}
 unsafe impl Sync for LoadedFont {}
 
 impl LoadedFont {
-    fn load(path: &str, index: u32) -> Option<Self> {
+    fn load(path: &str, index: u32, weight: Option<f32>) -> Option<Self> {
         let file = File::open(path).ok()?;
         let mmap = unsafe { Mmap::map(&file).ok()? };
         let slice: &[u8] = &mmap;
-        FontRef::try_from_slice_and_index(slice, index).ok()?;
+        let mut fr = FontRef::try_from_slice_and_index(slice, index).ok()?;
+        if let Some(w) = weight
+            && !fr.set_variation(b"wght", w)
+        {
+            return None;
+        }
         let ptr = (slice.as_ptr(), slice.len());
         Some(Self {
             _mmap: mmap,
             ptr,
             index,
+            weight,
         })
     }
 
     fn font_ref(&self) -> FontRef<'_> {
         let slice = unsafe { std::slice::from_raw_parts(self.ptr.0, self.ptr.1) };
-        FontRef::try_from_slice_and_index(slice, self.index).expect("validated font")
+        let mut fr = FontRef::try_from_slice_and_index(slice, self.index).expect("validated font");
+        if let Some(w) = self.weight {
+            fr.set_variation(b"wght", w);
+        }
+        fr
     }
 }
 
@@ -63,10 +75,12 @@ fn font_pack() -> &'static FontPack {
             ("/usr/share/fonts/TTF/DejaVuSans.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
         ];
+        // The same family as the regular one first, so that bold words don't look like another font's.
         let latin_bold_candidates = [
-            ("/usr/share/fonts/noto/NotoSans-Bold.ttf", 0),
-            ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0),
-            ("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", 0),
+            ("/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf", Some(700.0)),
+            ("/usr/share/fonts/noto/NotoSans-Bold.ttf", None),
+            ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", None),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", None),
         ];
         let cjk_regular_candidates = [
             ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2),
@@ -87,19 +101,19 @@ fn font_pack() -> &'static FontPack {
 
         let latin_regular = latin_regular_candidates
             .iter()
-            .find_map(|(p, idx)| LoadedFont::load(p, *idx));
+            .find_map(|(p, idx)| LoadedFont::load(p, *idx, None));
         let latin_bold = latin_bold_candidates
             .iter()
-            .find_map(|(p, idx)| LoadedFont::load(p, *idx));
+            .find_map(|(p, weight)| LoadedFont::load(p, 0, *weight));
         let cjk_regular = cjk_regular_candidates
             .iter()
-            .find_map(|(p, idx)| LoadedFont::load(p, *idx));
+            .find_map(|(p, idx)| LoadedFont::load(p, *idx, None));
         let cjk_bold = cjk_bold_candidates
             .iter()
-            .find_map(|(p, idx)| LoadedFont::load(p, *idx));
+            .find_map(|(p, idx)| LoadedFont::load(p, *idx, None));
         let symbols = symbol_candidates
             .iter()
-            .filter_map(|(p, idx)| LoadedFont::load(p, *idx))
+            .filter_map(|(p, idx)| LoadedFont::load(p, *idx, None))
             .collect();
 
         FontPack {
@@ -168,8 +182,8 @@ impl FontPack {
         })
     }
 
-    /// Returns `(ascent, line_height, visual_center_to_baseline)` in physical pixels.
-    fn metrics(&self, bold: bool, px: f32) -> (f32, f32, f32) {
+    /// Returns `(line_height, visual_center_to_baseline)` in physical pixels.
+    fn metrics(&self, bold: bool, px: f32) -> (f32, f32) {
         let primary = if bold {
             self.latin_bold
                 .as_ref()
@@ -198,9 +212,9 @@ impl FontPack {
             } else {
                 px * 0.36
             };
-            (ascent, line_h, center_off)
+            (line_h, center_off)
         } else {
-            (px * 0.85, px * 1.2, px * 0.36)
+            (px * 1.2, px * 0.36)
         }
     }
 }
@@ -249,8 +263,14 @@ impl Surface {
     pub fn flush(&self) {}
 
     pub fn context(&self) -> Context {
+        self.context_at((0, 0))
+    }
+
+    /// Draws as if the top left pixel here were this one of the window.
+    fn context_at(&self, origin: (i32, i32)) -> Context {
         Context {
             inner: RefCell::new(Canvas {
+                origin,
                 data: self.data,
                 width: self.width,
                 height: self.height,
@@ -274,7 +294,6 @@ struct DrawState {
     color: Rgba,
     line_width: f32,
     round_caps: bool,
-    even_odd: bool,
 }
 
 impl Default for DrawState {
@@ -286,12 +305,13 @@ impl Default for DrawState {
             color: Rgba::rgb(255, 255, 255),
             line_width: 1.0,
             round_caps: false,
-            even_odd: false,
         }
     }
 }
 
 struct Canvas {
+    /// The window's pixel that comes first here. Not (0, 0) only for a [`Layer`].
+    origin: (i32, i32),
     data: *mut u8,
     width: u32,
     height: u32,
@@ -357,18 +377,18 @@ impl Canvas {
         }
     }
 
+    fn transform(&self) -> Transform {
+        Transform::from_scale(self.state.scale, self.state.scale)
+            .post_translate(-self.origin.0 as f32, -self.origin.1 as f32)
+    }
+
     fn fill_path(&mut self, path: &Path) {
         let col = Self::mul_alpha(self.state.color, self.state.alpha);
         if col.3 == 0 {
             return;
         }
         let paint = Self::skia_paint(col);
-        let rule = if self.state.even_odd {
-            FillRule::EvenOdd
-        } else {
-            FillRule::Winding
-        };
-        let tf = Transform::from_scale(self.state.scale, self.state.scale);
+        let tf = self.transform();
         let _ = self.ensure_clip_mask();
         let has_clip = self.state.clip.is_some_and(|(x0, y0, x1, y1)| {
             x0 > 0 || y0 > 0 || x1 < self.width as i32 || y1 < self.height as i32
@@ -379,7 +399,7 @@ impl Canvas {
         let slice = unsafe { std::slice::from_raw_parts_mut(self.data, len) };
         if let Some(mut pixmap) = PixmapMut::from_bytes(slice, w, h) {
             let mask = if has_clip { self.clip_mask.as_ref() } else { None };
-            pixmap.fill_path(path, &paint, rule, tf, mask);
+            pixmap.fill_path(path, &paint, FillRule::Winding, tf, mask);
         }
     }
 
@@ -397,7 +417,7 @@ impl Canvas {
             stroke.line_cap = LineCap::Round;
             stroke.line_join = LineJoin::Round;
         }
-        let tf = Transform::from_scale(self.state.scale, self.state.scale);
+        let tf = self.transform();
         let _ = self.ensure_clip_mask();
         let has_clip = self.state.clip.is_some_and(|(x0, y0, x1, y1)| {
             x0 > 0 || y0 > 0 || x1 < self.width as i32 || y1 < self.height as i32
@@ -450,27 +470,89 @@ impl Canvas {
         let _ = a1;
     }
 
-    fn push_rounded_rect_subpath(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    /// The corners are those of the desktop: a superellipse that goes over into the edges, as in niri's
+    /// `geometry-corner-smoothing`. What ends in half circles stays as it is.
+    fn push_rounded_rect_subpath(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32, scale: f32) {
+        let half = w.min(h) * 0.5;
+        let r = r.min(half).max(0.0);
         if r <= 0.1 {
             if let Some(rect) = SkRect::from_xywh(x, y, w, h) {
                 pb.push_rect(rect);
             }
             return;
         }
-        const K: f32 = 0.5522848; // 4/3 * tan(pi/8)
-        let kr = r * K;
-        pb.move_to(x + r, y);
-        pb.line_to(x + w - r, y);
-        pb.cubic_to(x + w - r + kr, y, x + w, y + r - kr, x + w, y + r);
-        pb.line_to(x + w, y + h - r);
-        pb.cubic_to(x + w, y + h - r + kr, x + w - r + kr, y + h, x + w - r, y + h);
-        pb.line_to(x + r, y + h);
-        pb.cubic_to(x + r - kr, y + h, x, y + h - r + kr, x, y + h - r);
-        pb.line_to(x, y + r);
-        pb.cubic_to(x, y + r - kr, x + r - kr, y, x + r, y);
+        // Without room for all of it there's less smoothing.
+        let smooth = SMOOTHING.get().min(half / r - 1.0).max(0.0);
+        if smooth < 0.01 {
+            const K: f32 = 0.5522848; // 4/3 * tan(pi/8)
+            let kr = r * K;
+            pb.move_to(x + r, y);
+            pb.line_to(x + w - r, y);
+            pb.cubic_to(x + w - r + kr, y, x + w, y + r - kr, x + w, y + r);
+            pb.line_to(x + w, y + h - r);
+            pb.cubic_to(x + w, y + h - r + kr, x + w - r + kr, y + h, x + w - r, y + h);
+            pb.line_to(x + r, y + h);
+            pb.cubic_to(x + r - kr, y + h, x, y + h - r + kr, x, y + h - r);
+            pb.line_to(x, y + r);
+            pb.cubic_to(x, y + r - kr, x + r - kr, y, x + r, y);
+            pb.close();
+            return;
+        }
+        let reach = (1.0 + smooth) * r;
+        let n = ((reach * scale * 0.7).ceil() as usize).clamp(8, 48);
+        // From the top edge to the right one, as distances from the corner.
+        let e = 2.0 / superellipse_power(smooth);
+        let bend = |i: usize| {
+            let (sin, cos) = (i as f32 / n as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+            (reach * (1.0 - sin.max(0.0).powf(e)), reach * (1.0 - cos.max(0.0).powf(e)))
+        };
+        let (right, bottom) = (x + w, y + h);
+        for i in 0..=n {
+            let (a, b) = bend(i);
+            if i == 0 { pb.move_to(right - a, y + b) } else { pb.line_to(right - a, y + b) }
+        }
+        for i in (0..=n).rev() {
+            let (a, b) = bend(i);
+            pb.line_to(right - a, bottom - b);
+        }
+        for i in 0..=n {
+            let (a, b) = bend(i);
+            pb.line_to(x + a, bottom - b);
+        }
+        for i in (0..=n).rev() {
+            let (a, b) = bend(i);
+            pb.line_to(x + a, y + b);
+        }
         pb.close();
     }
+
+    /// The same place with its edges on whole pixels, so that they're sharp at any scale.
+    fn snapped(&self, x: f64, y: f64, w: f64, h: f64) -> (f32, f32, f32, f32) {
+        let s = self.state.scale;
+        let on = |v: f64| (v as f32 * s).round() / s;
+        let (x0, y0) = (on(x), on(y));
+        (x0, y0, on(x + w) - x0, on(y + h) - y0)
+    }
+}
+
+thread_local! {
+    static SMOOTHING: Cell<f32> = const { Cell::new(0.45) };
+}
+
+/// How far corners reach past their radius along the edges, in radii, from 0 to 1.
+pub fn set_smoothing(s: f64) {
+    SMOOTHING.set(s.clamp(0.0, 1.0) as f32);
+}
+
+/// `u^p + v^p <= 1` is what's inside of a corner.
+fn superellipse_power(smooth: f32) -> f32 {
+    2f32.ln() / -(1.0 - 0.29289 / (1.0 + smooth)).ln()
+}
+
+/// A picture of a part of the window, to be drawn again smaller and fainter.
+pub struct Layer {
+    pixels: Pixmap,
+    origin: (i32, i32),
 }
 
 pub struct Context {
@@ -546,10 +628,11 @@ impl Context {
     pub fn clip_rect(&self, x: f64, y: f64, w: f64, h: f64) {
         let mut c = self.inner.borrow_mut();
         let s = c.state.scale;
-        let nx0 = (x as f32 * s).floor() as i32;
-        let ny0 = (y as f32 * s).floor() as i32;
-        let nx1 = ((x + w) as f32 * s).ceil() as i32;
-        let ny1 = ((y + h) as f32 * s).ceil() as i32;
+        let (ox, oy) = c.origin;
+        let nx0 = (x as f32 * s).floor() as i32 - ox;
+        let ny0 = (y as f32 * s).floor() as i32 - oy;
+        let nx1 = ((x + w) as f32 * s).ceil() as i32 - ox;
+        let ny1 = ((y + h) as f32 * s).ceil() as i32 - oy;
         c.state.clip = Some(match c.state.clip {
             Some((ox0, oy0, ox1, oy1)) => (ox0.max(nx0), oy0.max(ny0), ox1.min(nx1), oy1.min(ny1)),
             None => (nx0, ny0, nx1, ny1),
@@ -584,10 +667,11 @@ impl Context {
             return;
         }
         let s = c.state.scale;
-        let mut x0 = (x as f32 * s).round() as i32;
-        let mut y0 = (y as f32 * s).round() as i32;
-        let mut x1 = ((x + w) as f32 * s).round() as i32;
-        let mut y1 = ((y + h) as f32 * s).round() as i32;
+        let (ox, oy) = c.origin;
+        let mut x0 = (x as f32 * s).round() as i32 - ox;
+        let mut y0 = (y as f32 * s).round() as i32 - oy;
+        let mut x1 = ((x + w) as f32 * s).round() as i32 - ox;
+        let mut y1 = ((y + h) as f32 * s).round() as i32 - oy;
         if let Some((cx0, cy0, cx1, cy1)) = c.state.clip {
             x0 = x0.max(cx0);
             y0 = y0.max(cy0);
@@ -625,7 +709,7 @@ impl Context {
                     buf[i] = ((sb + buf[i] as u32 * inv + 127) / 255) as u8;
                     buf[i + 1] = ((sg + buf[i + 1] as u32 * inv + 127) / 255) as u8;
                     buf[i + 2] = ((sr + buf[i + 2] as u32 * inv + 127) / 255) as u8;
-                    buf[i + 3] = 255;
+                    buf[i + 3] = ((255 * sa + buf[i + 3] as u32 * inv + 127) / 255) as u8;
                 }
             }
         }
@@ -636,8 +720,11 @@ impl Context {
             return;
         }
         let mut c = self.inner.borrow_mut();
+        let scale = c.state.scale;
+        // Dots and thin bars would change their shape.
+        let (x, y, w, h) = if w.min(h) >= 12.0 { c.snapped(x, y, w, h) } else { (x as f32, y as f32, w as f32, h as f32) };
         let mut pb = PathBuilder::new();
-        Canvas::push_rounded_rect_subpath(&mut pb, x as f32, y as f32, w as f32, h as f32, r as f32);
+        Canvas::push_rounded_rect_subpath(&mut pb, x, y, w, h, r as f32, scale);
         if let Some(path) = pb.finish() {
             let prev = c.state.color;
             c.state.color = color;
@@ -646,51 +733,119 @@ impl Context {
         }
     }
 
-    pub fn stroke_rounded_rect(&self, x: f64, y: f64, w: f64, h: f64, r: f64, width: f64, color: Rgba) {
+    /// A line along the inside of a rounded rectangle's edge.
+    pub fn border(&self, x: f64, y: f64, w: f64, h: f64, r: f64, width: f64, color: Rgba) {
         if w <= 0.0 || h <= 0.0 || color.3 == 0 {
             return;
         }
         let mut c = self.inner.borrow_mut();
+        let scale = c.state.scale;
+        let (x, y, w, h) = c.snapped(x, y, w, h);
+        let width = (width as f32 * scale).round().max(1.0) / scale;
+        let half = width * 0.5;
         let mut pb = PathBuilder::new();
-        Canvas::push_rounded_rect_subpath(&mut pb, x as f32, y as f32, w as f32, h as f32, r as f32);
+        Canvas::push_rounded_rect_subpath(&mut pb, x + half, y + half, w - width, h - width, r as f32 - half, scale);
         if let Some(path) = pb.finish() {
-            let prev_col = c.state.color;
-            let prev_w = c.state.line_width;
-            c.state.color = color;
-            c.state.line_width = width as f32;
+            let (color_before, width_before) = (c.state.color, c.state.line_width);
+            (c.state.color, c.state.line_width) = (color, width);
             c.stroke_path(&path);
-            c.state.color = prev_col;
-            c.state.line_width = prev_w;
+            (c.state.color, c.state.line_width) = (color_before, width_before);
         }
     }
 
-    pub fn shadow(&self, x: f64, y: f64, w: f64, h: f64, r: f64, spread: f64, alpha: u8) {
-        const STEPS: u32 = 6;
+    /// The shadow of what floats, a little below it. There's none under that itself.
+    pub fn shadow(&self, x: f64, y: f64, w: f64, h: f64, r: f64, blur: f64) {
         let mut c = self.inner.borrow_mut();
-        let prev_col = c.state.color;
-        let prev_eo = c.state.even_odd;
-        c.state.even_odd = true;
-        c.state.color = Rgba(0, 0, 0, (alpha as u32).div_ceil(STEPS) as u8);
-        let drop = spread as f32 * 0.25;
-        let (x, y, w, h, r, spread) = (x as f32, y as f32, w as f32, h as f32, r as f32, spread as f32);
-        for i in 1..=STEPS {
-            let g = spread * (i as f32 / STEPS as f32).powi(2);
-            let mut pb = PathBuilder::new();
-            Canvas::push_rounded_rect_subpath(&mut pb, x - g, y - g + drop, w + g * 2.0, h + g * 2.0, r + g);
-            Canvas::push_rounded_rect_subpath(&mut pb, x + 1.0, y + 1.0, w - 2.0, h - 2.0, r);
-            if let Some(path) = pb.finish() {
-                c.fill_path(&path);
+        let (scale, origin) = (c.state.scale, c.origin);
+        let strength = 102.0 * c.state.alpha;
+        let (x, y, w, h) = c.snapped(x, y, w, h);
+        let (x, y, w, h) = (x * scale - origin.0 as f32, y * scale - origin.1 as f32, w * scale, h * scale);
+        let (r, blur) = ((r as f32 * scale).min(w * 0.5).min(h * 0.5), (blur as f32 * scale).max(1.0));
+        let drop = blur * 0.25;
+        // How far a point is from the edge of such a rectangle, this far down.
+        let away = |px: f32, py: f32, down: f32| {
+            let dx = (px - x - w * 0.5).abs() - w * 0.5 + r;
+            let dy = (py - y - down - h * 0.5).abs() - h * 0.5 + r;
+            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+        };
+        let (x0, x1) = ((x - blur).floor().max(0.0) as usize, (x + w + blur).ceil().clamp(0.0, c.width as f32) as usize);
+        let (y0, y1) = ((y + drop - blur).floor().max(0.0) as usize, (y + h + drop + blur).ceil().clamp(0.0, c.height as f32) as usize);
+        let stride = c.stride as usize;
+        let buf = c.bytes_mut();
+        for row in y0..y1 {
+            let py = row as f32 + 0.5;
+            // Between its corners all of a row is hidden.
+            let level = py > y + r && py < y + h - r;
+            let mut col = x0;
+            while col < x1 {
+                let px = col as f32 + 0.5;
+                if level && px > x + 1.0 && px < x + w - 1.0 {
+                    col = ((x + w - 1.0) as usize).max(col + 1);
+                    continue;
+                }
+                let k = (0.5 - away(px, py, drop) / blur * 0.5).clamp(0.0, 1.0);
+                if k > 0.0 && away(px, py, 0.0) > -2.0 {
+                    let a = (k * k * (3.0 - 2.0 * k) * strength).round() as u32;
+                    let i = row * stride + col * 4;
+                    for b in &mut buf[i..i + 3] {
+                        *b = ((*b as u32 * (255 - a) + 127) / 255) as u8;
+                    }
+                    buf[i + 3] = ((255 * a + buf[i + 3] as u32 * (255 - a) + 127) / 255) as u8;
+                }
+                col += 1;
             }
         }
-        c.state.color = prev_col;
-        c.state.even_odd = prev_eo;
     }
 
-    pub fn measure_text(&self, text: &str, _font_family: &str, size_px: f64, bold: bool) -> (f64, f64) {
+    /// What `draw` draws within this part of the window, by itself.
+    pub fn layer(&self, x: f64, y: f64, w: f64, h: f64, draw: impl FnOnce(&Context)) -> Option<Layer> {
+        let (scale, width, height) = {
+            let c = self.inner.borrow();
+            (c.state.scale, c.width as i32, c.height as i32)
+        };
+        let px = |v: f64| (v as f32 * scale).round() as i32;
+        let (x0, y0) = (px(x).max(0), px(y).max(0));
+        let (x1, y1) = (px(x + w).min(width), px(y + h).min(height));
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+        let mut pixels = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32)?;
+        let (pw, ph) = (pixels.width(), pixels.height());
+        {
+            // SAFETY: the pixels outlive the surface, and nothing else touches them meanwhile.
+            let surface = unsafe { Surface::for_data(pixels.data_mut().as_mut_ptr(), pw, ph, pw * 4) }?;
+            let cr = surface.context_at((x0, y0));
+            cr.scale(scale as f64, scale as f64);
+            draw(&cr);
+        }
+        Some(Layer { pixels, origin: (x0, y0) })
+    }
+
+    /// Draws all of it at `size`, up to 1, where the point `at` stays in its place.
+    pub fn draw_layer(&self, layer: &Layer, at: (f64, f64), size: f32, alpha: f32) {
+        let mut c = self.inner.borrow_mut();
+        let k = 1.0 - size;
+        let (ax, ay) = (at.0 as f32 * c.state.scale, at.1 as f32 * c.state.scale);
+        let tf = Transform::from_row(
+            size,
+            0.0,
+            0.0,
+            size,
+            layer.origin.0 as f32 * size + ax * k,
+            layer.origin.1 as f32 * size + ay * k,
+        );
+        let paint = PixmapPaint { opacity: alpha.clamp(0.0, 1.0), quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        let (w, h) = (c.width, c.height);
+        if let Some(mut to) = PixmapMut::from_bytes(c.bytes_mut(), w, h) {
+            to.draw_pixmap(0, 0, layer.pixels.as_ref(), &paint, tf, None);
+        }
+    }
+
+    pub fn measure_text(&self, text: &str, size_px: f64, bold: bool) -> (f64, f64) {
         let scale = self.inner.borrow().state.scale;
         let px = (size_px as f32 * scale).max(6.0);
         let pack = font_pack();
-        let (_, line_h, _) = pack.metrics(bold, px);
+        let (line_h, _) = pack.metrics(bold, px);
         let mut pen_x = 0.0f32;
         for ch in text.chars() {
             if let Some((_, fr, gid)) = pack.resolve(ch, bold) {
@@ -700,43 +855,12 @@ impl Context {
         ((pen_x / scale) as f64, (line_h / scale) as f64)
     }
 
-    pub fn draw_text(
-        &self,
-        text: &str,
-        x: f64,
-        y: f64,
-        font_family: &str,
-        size_px: f64,
-        color: Rgba,
-        bold: bool,
-        max_w: Option<f64>,
-    ) {
-        self.draw_text_inner(text, x, y, false, font_family, size_px, color, bold, max_w);
-    }
-
     /// Draws text left-aligned at `x` and optically vertically centered on `cy`.
     pub fn draw_text_vcentered(
         &self,
         text: &str,
         x: f64,
         cy: f64,
-        font_family: &str,
-        size_px: f64,
-        color: Rgba,
-        bold: bool,
-        max_w: Option<f64>,
-    ) {
-        self.draw_text_inner(text, x, cy, true, font_family, size_px, color, bold, max_w);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_inner(
-        &self,
-        text: &str,
-        x: f64,
-        y_or_cy: f64,
-        vcenter: bool,
-        _font_family: &str,
         size_px: f64,
         color: Rgba,
         bold: bool,
@@ -754,7 +878,7 @@ impl Context {
         let px = (size_px as f32 * scale).max(6.0);
         let px_tenths = (px * 10.0).round().clamp(10.0, u16::MAX as f32) as u16;
         let pack = font_pack();
-        let (ascent, _, center_off) = pack.metrics(bold, px);
+        let (_, center_off) = pack.metrics(bold, px);
 
         let max_phys_w = max_w.map(|mw| (mw.max(1.0) as f32) * scale);
         let ellip_w = if max_phys_w.is_some() {
@@ -814,12 +938,8 @@ impl Context {
             return;
         }
 
-        let mut pen_x = (x as f32) * scale;
-        let base_y = if vcenter {
-            (y_or_cy as f32) * scale + center_off
-        } else {
-            (y_or_cy as f32) * scale + ascent
-        };
+        let mut pen_x = (x as f32) * scale - c.origin.0 as f32;
+        let base_y = (cy as f32) * scale - c.origin.1 as f32 + center_off;
         let stride = c.stride as usize;
         let buf = c.bytes_mut();
         let (cr, cg, cb, ca) = (color.0 as u32, color.1 as u32, color.2 as u32, color.3 as u32);
@@ -900,7 +1020,7 @@ impl Context {
                                 buf[i] = ((cb * a + buf[i] as u32 * inv + 127) / 255) as u8;
                                 buf[i + 1] = ((cg * a + buf[i + 1] as u32 * inv + 127) / 255) as u8;
                                 buf[i + 2] = ((cr * a + buf[i + 2] as u32 * inv + 127) / 255) as u8;
-                                buf[i + 3] = 255;
+                                buf[i + 3] = ((255 * a + buf[i + 3] as u32 * inv + 127) / 255) as u8;
                             }
                         }
                     }
@@ -915,13 +1035,12 @@ impl Context {
         text: &str,
         cx: f64,
         cy: f64,
-        font_family: &str,
         size_px: f64,
         color: Rgba,
         bold: bool,
     ) {
-        let (w, _) = self.measure_text(text, font_family, size_px, bold);
-        self.draw_text_vcentered(text, cx - w * 0.5, cy, font_family, size_px, color, bold, None);
+        let (w, _) = self.measure_text(text, size_px, bold);
+        self.draw_text_vcentered(text, cx - w * 0.5, cy, size_px, color, bold, None);
     }
 }
 

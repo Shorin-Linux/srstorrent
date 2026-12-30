@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::look::{Desktop, LookConfig, Metrics};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba(pub u8, pub u8, pub u8, pub u8);
 
@@ -14,141 +16,127 @@ impl Rgba {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Theme {
-    pub bg: Rgba,
-    pub header_bg: Rgba,
-    pub surface: Rgba,
-    pub card: Rgba,
-    pub card_hover: Rgba,
-    pub card_selected: Rgba,
-    pub input_bg: Rgba,
-    pub hover: Rgba,
-    pub active_bg: Rgba,
-    pub border: Rgba,
-    pub border_subtle: Rgba,
+    /// The window, around its cards.
+    pub chrome: Rgba,
+    /// The cards that hold what the window is about.
+    pub view: Rgba,
+    /// Menus and dialogs.
+    pub menu: Rgba,
     pub text: Rgba,
-    pub text_dim: Rgba,
-    pub text_muted: Rgba,
+    /// What explains something, and what can't be pressed now.
+    pub dim: Rgba,
+    pub off: Rgba,
+    /// Lines between groups, and the one around what floats.
+    pub rule: Rgba,
+    pub edge: Rgba,
+    /// Around the cards, where they're nearly as light as the window.
+    pub card_edge: Option<Rgba>,
+    /// What the pointer is on, and what's selected.
+    pub hover: Rgba,
+    pub selected: Rgba,
+    /// Buttons and fields.
+    pub field: Rgba,
     pub accent: Rgba,
     pub accent_fg: Rgba,
-    pub accent_soft: Rgba,
     pub success: Rgba,
     pub warning: Rgba,
     pub danger: Rgba,
-    pub progress_track: Rgba,
-    pub dark: bool,
-    pub font_family: String,
+    pub m: Metrics,
     stamp: Vec<Option<SystemTime>>,
 }
 
 impl Theme {
-    pub fn load() -> Self {
+    pub fn load(look: &LookConfig, desktop: &Desktop) -> Self {
         let paths = gtk_css_paths();
-        let stamp = paths
-            .iter()
-            .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
-            .collect();
+        let stamp = stamps(&paths);
         let mut defs = HashMap::new();
         let mut visited = HashSet::new();
         for p in &paths {
             parse_css_file(p, &mut defs, &mut visited, 0);
         }
+        Self::build(&defs, look, desktop, stamp)
+    }
 
-        let get = |names: &[&str]| -> Option<(u8, u8, u8)> {
-            for &n in names {
-                if let Some(c) = resolve_color(n, &defs, 0) {
-                    return Some(c);
-                }
-            }
-            None
-        };
+    fn build(defs: &HashMap<String, String>, look: &LookConfig, desktop: &Desktop, stamp: Vec<Option<SystemTime>>) -> Self {
+        let get = |names: &[&str]| names.iter().find_map(|n| resolve_color(n, defs, 0));
+        // The user's colours say themselves whether they're dark.
+        let own = get(&["view_bg_color", "window_bg_color", "theme_bg_color"]);
+        let dark = own.map_or(desktop.dark, |c| luma(c) < 140);
+        // A light look for those without any colours of their own.
+        let airy = !dark && defs.is_empty();
+        let pick = |names: &[&str], d: Rgb, l: Rgb| get(names).unwrap_or(if dark { d } else { l });
+        let solid = |c: Rgb| Rgba::rgb(c.0, c.1, c.2);
+        let share = |c: Rgba, k: f32| c.with_alpha((255.0 * k).round() as u8);
 
-        let bg_rgb = get(&["window_bg_color", "theme_bg_color", "view_bg_color"]).unwrap_or((24, 25, 30));
-        let luma = (bg_rgb.0 as u32 * 299 + bg_rgb.1 as u32 * 587 + bg_rgb.2 as u32 * 114) / 1000;
-        let dark = luma < 140;
-
-        let text_rgb = get(&["window_fg_color", "view_fg_color", "theme_fg_color"])
-            .unwrap_or(if dark { (236, 238, 244) } else { (30, 32, 38) });
-        let accent_rgb = get(&["accent_bg_color", "accent_color", "theme_selected_bg_color"])
-            .unwrap_or((112, 165, 248));
-        let accent_luma =
-            (accent_rgb.0 as u32 * 299 + accent_rgb.1 as u32 * 587 + accent_rgb.2 as u32 * 114) / 1000;
-        let accent_fg_rgb = get(&["accent_fg_color"])
-            .unwrap_or(if accent_luma > 155 { (20, 22, 26) } else { (255, 255, 255) });
-
-        let header_rgb = get(&["headerbar_bg_color", "popover_bg_color"])
-            .unwrap_or_else(|| mix_rgb(bg_rgb, text_rgb, if dark { 0.04 } else { 0.03 }));
-        let surface_rgb = get(&["popover_bg_color", "card_bg_color", "headerbar_bg_color"])
-            .unwrap_or_else(|| mix_rgb(bg_rgb, text_rgb, if dark { 0.07 } else { 0.04 }));
-        let card_rgb = mix_rgb(bg_rgb, text_rgb, if dark { 0.045 } else { 0.025 });
-        let card_hover_rgb = mix_rgb(bg_rgb, text_rgb, if dark { 0.085 } else { 0.055 });
-        let card_selected_rgb = mix_rgb(card_rgb, accent_rgb, if dark { 0.16 } else { 0.12 });
-        let input_rgb = if dark {
-            mix_rgb(bg_rgb, (0, 0, 0), 0.25)
-        } else {
-            mix_rgb(bg_rgb, (255, 255, 255), 0.65)
-        };
-        let border_rgb = get(&["borders"])
-            .unwrap_or_else(|| mix_rgb(surface_rgb, text_rgb, if dark { 0.16 } else { 0.14 }));
-        let border_subtle_rgb = mix_rgb(bg_rgb, text_rgb, if dark { 0.09 } else { 0.08 });
-        let hover_rgb = mix_rgb(surface_rgb, text_rgb, if dark { 0.10 } else { 0.07 });
-        let active_bg_rgb = mix_rgb(surface_rgb, accent_rgb, if dark { 0.25 } else { 0.20 });
-        let text_dim_rgb = mix_rgb(text_rgb, bg_rgb, 0.36);
-        let text_muted_rgb = mix_rgb(text_rgb, bg_rgb, 0.56);
-        let progress_track_rgb = mix_rgb(card_rgb, text_rgb, if dark { 0.12 } else { 0.10 });
-
-        let success_rgb = get(&["success_bg_color", "success_color"])
-            .unwrap_or(if dark { (94, 204, 138) } else { (34, 154, 88) });
-        let warning_rgb = get(&["warning_bg_color", "warning_color"])
-            .unwrap_or(if dark { (238, 184, 88) } else { (198, 132, 24) });
-        let danger_rgb = get(&["destructive_bg_color", "error_bg_color", "error_color"])
-            .unwrap_or(if dark { (236, 106, 118) } else { (204, 58, 68) });
+        let view = pick(&["view_bg_color", "window_bg_color", "theme_bg_color"], (30, 30, 30), (255, 255, 255));
+        let accent = pick(&["accent_bg_color", "accent_color", "theme_selected_bg_color"], (53, 132, 228), (28, 113, 216));
+        let accent_fg = get(&["accent_fg_color"]).unwrap_or(if luma(accent) > 155 { (20, 22, 26) } else { (255, 255, 255) });
+        let head = pick(&["headerbar_bg_color", "window_bg_color", "theme_bg_color"], (48, 48, 48), (235, 235, 235));
+        let chrome = if airy { (243, 248, 253) } else { mix_rgb(head, accent, 0.06) };
+        let menu = pick(&["popover_bg_color", "dialog_bg_color", "view_bg_color"], (56, 56, 56), (255, 255, 255));
+        let text = solid(pick(&["window_fg_color", "view_fg_color", "theme_fg_color"], (255, 255, 255), (36, 38, 43)));
+        let accent = solid(accent);
 
         Theme {
-            bg: Rgba::rgb(bg_rgb.0, bg_rgb.1, bg_rgb.2),
-            header_bg: Rgba::rgb(header_rgb.0, header_rgb.1, header_rgb.2),
-            surface: Rgba::rgb(surface_rgb.0, surface_rgb.1, surface_rgb.2),
-            card: Rgba::rgb(card_rgb.0, card_rgb.1, card_rgb.2),
-            card_hover: Rgba::rgb(card_hover_rgb.0, card_hover_rgb.1, card_hover_rgb.2),
-            card_selected: Rgba::rgb(card_selected_rgb.0, card_selected_rgb.1, card_selected_rgb.2),
-            input_bg: Rgba::rgb(input_rgb.0, input_rgb.1, input_rgb.2),
-            hover: Rgba::rgb(hover_rgb.0, hover_rgb.1, hover_rgb.2),
-            active_bg: Rgba::rgb(active_bg_rgb.0, active_bg_rgb.1, active_bg_rgb.2),
-            border: Rgba::rgb(border_rgb.0, border_rgb.1, border_rgb.2),
-            border_subtle: Rgba::rgb(border_subtle_rgb.0, border_subtle_rgb.1, border_subtle_rgb.2),
-            text: Rgba::rgb(text_rgb.0, text_rgb.1, text_rgb.2),
-            text_dim: Rgba::rgb(text_dim_rgb.0, text_dim_rgb.1, text_dim_rgb.2),
-            text_muted: Rgba::rgb(text_muted_rgb.0, text_muted_rgb.1, text_muted_rgb.2),
-            accent: Rgba::rgb(accent_rgb.0, accent_rgb.1, accent_rgb.2),
-            accent_fg: Rgba::rgb(accent_fg_rgb.0, accent_fg_rgb.1, accent_fg_rgb.2),
-            accent_soft: Rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, if dark { 42 } else { 34 }),
-            success: Rgba::rgb(success_rgb.0, success_rgb.1, success_rgb.2),
-            warning: Rgba::rgb(warning_rgb.0, warning_rgb.1, warning_rgb.2),
-            danger: Rgba::rgb(danger_rgb.0, danger_rgb.1, danger_rgb.2),
-            progress_track: Rgba::rgb(progress_track_rgb.0, progress_track_rgb.1, progress_track_rgb.2),
-            dark,
-            font_family: read_gtk_font_family(),
+            chrome: solid(chrome),
+            view: solid(view),
+            menu: solid(menu),
+            text,
+            dim: share(text, 0.7),
+            off: share(text, 0.4),
+            rule: share(text, 0.09),
+            edge: share(text, 0.12),
+            card_edge: airy.then_some(Rgba::rgb(227, 229, 233)),
+            hover: share(text, 0.1),
+            selected: share(accent, 0.26),
+            field: share(text, if airy { 0.06 } else { 0.1 }),
+            accent,
+            accent_fg: solid(accent_fg),
+            success: solid(pick(&["success_color", "success_bg_color"], (94, 204, 138), (34, 154, 88))),
+            warning: solid(pick(&["warning_color", "warning_bg_color"], (238, 184, 88), (150, 92, 8))),
+            // For words, so it has to be readable on a menu.
+            danger: solid(
+                get(&["error_color", "destructive_color"])
+                    .filter(|c| contrast(*c, menu) >= 4.5)
+                    .unwrap_or(if dark { (255, 138, 128) } else { (179, 38, 30) }),
+            ),
+            m: Metrics::new(look, desktop),
             stamp,
         }
     }
 
-    pub fn reload_if_changed(&mut self) -> bool {
-        let paths = gtk_css_paths();
-        let now: Vec<Option<SystemTime>> = paths
-            .iter()
-            .map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()))
-            .collect();
-        if now != self.stamp {
-            *self = Self::load();
-            return true;
-        }
-        false
+    /// Whether the files the colours come from aren't as they were.
+    pub fn is_stale(&self) -> bool {
+        stamps(&gtk_css_paths()) != self.stamp
     }
 }
 
-fn config_root() -> PathBuf {
+type Rgb = (u8, u8, u8);
+
+fn luma(c: Rgb) -> u32 {
+    (c.0 as u32 * 299 + c.1 as u32 * 587 + c.2 as u32 * 114) / 1000
+}
+
+/// How well two colours can be told apart, from 1 to 21.
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let light = |c: Rgb| {
+        let f = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.0) + 0.7152 * f(c.1) + 0.0722 * f(c.2)
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn stamps(paths: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    paths.iter().map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect()
+}
+
+pub fn config_root() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -158,58 +146,12 @@ fn config_root() -> PathBuf {
 fn gtk_css_paths() -> Vec<PathBuf> {
     let cfg = config_root();
     vec![
-        cfg.join("gtk-3.0").join("colors.css"),
-        cfg.join("gtk-3.0").join("gtk.css"),
+        // What comes later counts more, and other programs take GTK 3's.
         cfg.join("gtk-4.0").join("colors.css"),
         cfg.join("gtk-4.0").join("gtk.css"),
-        cfg.join("gtk-3.0").join("settings.ini"),
-        cfg.join("gtk-4.0").join("settings.ini"),
+        cfg.join("gtk-3.0").join("colors.css"),
+        cfg.join("gtk-3.0").join("gtk.css"),
     ]
-}
-
-fn read_gtk_font_family() -> String {
-    let cfg = config_root();
-    let mut family = "Sans".to_string();
-    for dir in ["gtk-4.0", "gtk-3.0"] {
-        if let Ok(text) = std::fs::read_to_string(cfg.join(dir).join("settings.ini")) {
-            for line in text.lines() {
-                if let Some((k, v)) = line.split_once('=')
-                    && k.trim() == "gtk-font-name"
-                {
-                    let val = v.trim();
-                    let fam = val
-                        .rsplit_once(' ')
-                        .and_then(|(f, sz)| sz.parse::<f32>().ok().map(|_| f.trim()))
-                        .unwrap_or(val);
-                    if !fam.is_empty() {
-                        family = fam.to_string();
-                        break;
-                    }
-                }
-            }
-            if family != "Sans" {
-                break;
-            }
-        }
-    }
-    // Latin-only GTK fonts force Pango/Fontconfig to run a slow full FcFontSort fallback
-    // scan on the first CJK glyph (~60-120ms). If a fast CJK sans font is installed, use it
-    // directly so first-frame text shaping completes in ~15-25ms.
-    if matches!(
-        family.as_str(),
-        "Sans" | "Adwaita Sans" | "Cantarell" | "Inter" | "Noto Sans"
-    ) {
-        for (path, cjk_fam) in [
-            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", "Noto Sans CJK SC"),
-            ("/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf", "Source Han Sans CN"),
-            ("/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc", "WenQuanYi Micro Hei"),
-        ] {
-            if Path::new(path).exists() {
-                return cjk_fam.to_string();
-            }
-        }
-    }
-    family
 }
 
 fn parse_css_file(
@@ -337,5 +279,29 @@ mod tests {
         assert_eq!(resolve_color("accent", &defs, 0), Some((137, 180, 250)));
         assert_eq!(resolve_color("mixed", &defs, 0), Some((84, 105, 148)));
     }
-}
 
+    fn over(top: Rgba, below: Rgb) -> Rgb {
+        mix_rgb(below, (top.0, top.1, top.2), top.3 as f32 / 255.0)
+    }
+
+    #[test]
+    fn words_are_readable_everywhere() {
+        let user: HashMap<String, String> = [("view_bg_color", "#181c20"), ("window_bg_color", "#1c2024"), ("window_fg_color", "#e0e2e8"), ("headerbar_bg_color", "#1c2024"), ("popover_bg_color", "#1c2024"), ("accent_bg_color", "#99ccf9"), ("accent_fg_color", "#003351"), ("error_color", "#701010")]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into();
+        for (defs, dark) in [(HashMap::new(), true), (HashMap::new(), false), (user, true)] {
+            let desktop = Desktop { font_size: 14.0, dark, motion: true };
+            let t = Theme::build(&defs, &LookConfig::default(), &desktop, vec![]);
+            for ground in [t.chrome, t.view, t.menu] {
+                let ground = (ground.0, ground.1, ground.2);
+                for under in [ground, over(t.field, ground), over(t.selected, ground)] {
+                    assert!(contrast(over(t.text, under), under) >= 4.5, "{dark} {under:?}");
+                }
+                assert!(contrast(over(t.dim, ground), ground) >= 4.5, "{dark} {ground:?}");
+                assert!(contrast(over(t.danger, ground), ground) >= 4.5, "{dark} {ground:?}");
+            }
+            let accent = (t.accent.0, t.accent.1, t.accent.2);
+            assert!(contrast(over(t.accent_fg, accent), accent) >= 3.5, "{dark}");
+        }
+    }
+}
