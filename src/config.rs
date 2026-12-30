@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::tr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseAction {
@@ -71,7 +73,7 @@ impl AppConfig {
             // It's written anew when the program ends, so what was there is kept.
             let kept = config_dir.join("config.json.bad");
             let _ = std::fs::copy(&path, &kept);
-            eprintln!("{}: {e}，已使用默认设置，原文件另存为 {}", path.display(), kept.display());
+            eprintln!("{}", tr::settings_unreadable(path.display(), e, kept.display()));
             Self::default()
         })
     }
@@ -192,13 +194,13 @@ pub fn format_eta(secs: Option<u64>) -> String {
     let m = (s % 3600) / 60;
     let sec = s % 60;
     if d > 0 {
-        format!("{d}天 {h}时")
+        tr::eta_days(d, h)
     } else if h > 0 {
-        format!("{h}时 {m}分")
+        tr::eta_hours(h, m)
     } else if m > 0 {
-        format!("{m}分 {sec}秒")
+        tr::eta_minutes(m, sec)
     } else {
-        format!("{sec}秒")
+        tr::eta_seconds(sec)
     }
 }
 
@@ -213,6 +215,8 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
         assert_eq!(format_speed(0), "0 B/s");
         assert_eq!(format_eta(None), "∞");
+        assert_eq!(format_eta(Some(65)), "1m 5s");
+        tr::use_chinese(true);
         assert_eq!(format_eta(Some(65)), "1分 5秒");
         assert_eq!(format_eta(Some(3661)), "1时 1分");
     }
