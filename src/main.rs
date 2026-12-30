@@ -4,18 +4,21 @@ mod ffi;
 mod icons;
 mod ipc;
 mod look;
+mod selection;
 mod theme;
 mod tray;
 mod ui;
 mod wayland;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::config::{AppConfig, CloseAction};
-use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, TorrentPhase};
+use crate::engine::{EngineCommand, EngineHandle, EngineSnapshot, TorrentPhase, TorrentView};
+use crate::ffi::Mods;
 use crate::ipc::{IpcCommand, IpcServer, WakeFd};
 use crate::look::Desktop;
 use crate::theme::Theme;
@@ -283,14 +286,11 @@ fn main() {
             dirty = true;
         }
         // Keep selection valid
-        if let Some(sel) = ui.selected_id
-            && !snap.torrents.iter().any(|t| t.id == sel)
-        {
-            ui.selected_id = None;
+        if !ui.selection.is_empty() {
+            let listed = ui.listed(&snap);
+            ui.selection.keep(&listed);
         }
-        if let Some(menu) = &ui.context_menu
-            && !snap.torrents.iter().any(|t| t.id == menu.torrent_id)
-        {
+        if ui.selection.is_empty() {
             ui.context_menu = None;
         }
 
@@ -356,6 +356,7 @@ fn main() {
                             dirty = true;
                             continue;
                         }
+                        ui.stretch_band(&snap);
                         let cursor = ui
                             .hit_test(x, y)
                             .map(|h| h.cursor)
@@ -366,10 +367,11 @@ fn main() {
                     WlEvent::PointerLeave => {
                         ui.mouse_x = -1.0;
                         ui.mouse_y = -1.0;
+                        ui.end_band();
                         dirty = true;
                     }
-                    WlEvent::PointerButton { button: BTN_LEFT, pressed: false } => {
-                        if ui.scroll_drag.take().is_some() {
+                    WlEvent::PointerButton { button: BTN_LEFT, pressed: false, .. } => {
+                        if ui.scroll_drag.take().is_some() | ui.end_band() {
                             dirty = true;
                         }
                     }
@@ -385,7 +387,8 @@ fn main() {
                         }
                         dirty = true;
                     }
-                    WlEvent::PointerButton { button, pressed: true } => {
+                    WlEvent::PointerButton { button, pressed: true, mods } => {
+                        ui.end_band();
                         if button == BTN_RIGHT {
                             if ui.modal.is_none() {
                                 ui.main_menu_open = false;
@@ -395,12 +398,10 @@ fn main() {
                                     | HitAction::OpenTorrentFolder(id)
                                     | HitAction::PromptDeleteTorrent(id) = hit.action
                                     {
-                                        ui.selected_id = Some(id);
-                                        ui.context_menu = Some(ContextMenu {
-                                            x: ui.mouse_x,
-                                            y: ui.mouse_y,
-                                            torrent_id: id,
-                                        });
+                                        if !ui.selection.contains(id) {
+                                            ui.selection.only(id);
+                                        }
+                                        ui.context_menu = Some(ContextMenu { x: ui.mouse_x, y: ui.mouse_y });
                                         dirty = true;
                                         continue;
                                     }
@@ -411,6 +412,7 @@ fn main() {
                         } else if button == BTN_LEFT {
                             handle_left_click(
                                 win,
+                                mods,
                                 &mut ui,
                                 &mut cfg,
                                 &cfg_dir,
@@ -427,14 +429,14 @@ fn main() {
                         sym,
                         utf8,
                         pressed: true,
-                        ctrl,
+                        mods,
                         ..
                     } => {
                         handle_key(
                             win,
                             sym,
                             &utf8,
-                            ctrl,
+                            mods,
                             &mut ui,
                             &mut cfg,
                             &cfg_dir,
@@ -515,6 +517,7 @@ fn main() {
 #[allow(clippy::too_many_arguments)]
 fn handle_left_click(
     win: &WaylandWindow,
+    mods: Mods,
     ui: &mut UiState,
     cfg: &mut AppConfig,
     cfg_dir: &PathBuf,
@@ -530,7 +533,8 @@ fn handle_left_click(
         return;
     };
 
-    if !matches!(hit.action, HitAction::ContextAction { .. }) {
+    let menu_was_open = ui.context_menu.is_some() || ui.main_menu_open;
+    if !matches!(hit.action, HitAction::ContextAction(_)) {
         ui.context_menu = None;
     }
     if !matches!(hit.action, HitAction::ToggleMainMenu) {
@@ -587,7 +591,14 @@ fn handle_left_click(
             let double = ui
                 .last_click
                 .is_some_and(|(prev, at)| prev == id && at.elapsed() < Duration::from_millis(380));
-            ui.selected_id = Some(id);
+            let Mods { ctrl, shift } = mods;
+            let kept = if ctrl || shift { ui.selection.ids().clone() } else { Default::default() };
+            ui.selection.click(id, ctrl, shift, &ui.listed(snap));
+            ui.start_band(kept);
+            if ctrl || shift {
+                ui.last_click = None;
+                return;
+            }
             ui.last_click = Some((id, now));
             if double {
                 ui.inspector_open = !ui.inspector_open;
@@ -598,34 +609,21 @@ fn handle_left_click(
                 }
             }
         }
-        HitAction::ToggleTorrentPause(id) => {
-            if let Some(t) = snap.torrents.iter().find(|x| x.id == id) {
-                if t.phase == TorrentPhase::Paused {
-                    engine.send(EngineCommand::Resume(id));
-                } else {
-                    engine.send(EngineCommand::Pause(id));
-                }
+        // One that only closes a menu does nothing else.
+        HitAction::ListGround if menu_was_open => {}
+        HitAction::ListGround => {
+            let more = mods.ctrl || mods.shift;
+            let kept = if more { ui.selection.ids().clone() } else { Default::default() };
+            if !more {
+                ui.selection.clear();
             }
+            ui.start_band(kept);
         }
-        HitAction::OpenTorrentFolder(id) => {
-            if let Some(t) = snap.torrents.iter().find(|x| x.id == id) {
-                open_folder(&t.output_folder);
-            }
-        }
-        HitAction::PromptDeleteTorrent(id) => {
-            if let Some(t) = snap.torrents.iter().find(|x| x.id == id) {
-                ui.modal = Some(Modal::Delete {
-                    torrent_id: id,
-                    name: t.name.clone(),
-                    delete_files: false,
-                });
-            }
-        }
+        HitAction::ToggleTorrentPause(id) => pause_or_resume(engine, &ui.group(id, snap)),
+        HitAction::OpenTorrentFolder(id) => open_folders(&ui.group(id, snap)),
+        HitAction::PromptDeleteTorrent(id) => ui.ask_to_remove(&ui.group(id, snap)),
         HitAction::ToggleInspector => {
             ui.inspector_open = !ui.inspector_open;
-            if ui.inspector_open && ui.selected_id.is_none() {
-                ui.selected_id = ui.filtered_torrents(snap).first().map(|t| t.id);
-            }
         }
         HitAction::SetInspectorTab(tab) => {
             ui.inspector_tab = tab;
@@ -666,36 +664,22 @@ fn handle_left_click(
                 "已关闭限速模式".into()
             });
         }
-        HitAction::ContextAction { torrent_id, idx } => {
+        HitAction::ContextAction(idx) => {
             ui.context_menu = None;
-            if let Some(t) = snap.torrents.iter().find(|x| x.id == torrent_id) {
-                match idx {
-                    0 => {
-                        if t.phase == TorrentPhase::Paused {
-                            engine.send(EngineCommand::Resume(torrent_id));
-                        } else {
-                            engine.send(EngineCommand::Pause(torrent_id));
-                        }
-                    }
-                    1 => open_folder(&t.output_folder),
-                    2 => {
-                        copy_to_clipboard(&t.magnet_uri());
-                        ui.set_toast("已复制磁力链接");
-                    }
-                    3 => {
-                        ui.selected_id = Some(torrent_id);
-                        ui.inspector_open = true;
-                        ui.inspector_tab = InspectorTab::Files;
-                    }
-                    4 => {
-                        ui.modal = Some(Modal::Delete {
-                            torrent_id,
-                            name: t.name.clone(),
-                            delete_files: false,
-                        });
-                    }
-                    _ => {}
+            let what = ui.chosen(snap);
+            match idx {
+                0 => pause_or_resume(engine, &what),
+                1 => open_folders(&what),
+                2 if !what.is_empty() => {
+                    copy_to_clipboard(&what.iter().map(|t| t.magnet_uri()).collect::<Vec<_>>().join("\n"));
+                    ui.set_toast(if what.len() == 1 { "已复制磁力链接".to_string() } else { format!("已复制 {} 个磁力链接", what.len()) });
                 }
+                3 => {
+                    ui.inspector_open = true;
+                    ui.inspector_tab = InspectorTab::Files;
+                }
+                4 => ui.ask_to_remove(&what),
+                _ => {}
             }
         }
         HitAction::ModalFocus(f) => {
@@ -931,16 +915,7 @@ fn confirm_modal(
                 only_files,
             });
         }
-        Modal::Delete {
-            torrent_id,
-            delete_files,
-            ..
-        } => {
-            engine.send(EngineCommand::Delete {
-                id: torrent_id,
-                delete_files,
-            });
-        }
+        Modal::Delete { ids, delete_files, .. } => engine.send(EngineCommand::Delete { ids, delete_files }),
         Modal::CloseConfirm { remember } => {
             if remember {
                 cfg.close_action = CloseAction::MinimizeToTray;
@@ -982,7 +957,7 @@ fn handle_key(
     win: &WaylandWindow,
     sym: u32,
     utf8: &str,
-    ctrl: bool,
+    mods: Mods,
     ui: &mut UiState,
     cfg: &mut AppConfig,
     cfg_dir: &PathBuf,
@@ -991,6 +966,7 @@ fn handle_key(
     running: &mut bool,
     hide_window: &mut bool,
 ) {
+    let ctrl = mods.ctrl;
     if sym == XKB_ESCAPE {
         if ui.modal.is_some() {
             ui.modal = None;
@@ -1008,10 +984,12 @@ fn handle_key(
             ui.search_focused = false;
             return;
         }
-        if ui.inspector_open {
+        if ui.inspector_open && ui.selection.single().is_some() {
             ui.inspector_open = false;
-            return;
+        } else {
+            ui.selection.clear();
         }
+        return;
     }
 
     // Modal keyboard handling
@@ -1110,7 +1088,9 @@ fn handle_key(
 
     // Global & vim-like shortcuts
     if ctrl {
-        if sym_is_ascii(sym, b'v') {
+        if sym_is_ascii(sym, b'a') {
+            ui.selection.all(&ui.listed(snap));
+        } else if sym_is_ascii(sym, b'v') {
             if let Some(clip) = win.read_clipboard() {
                 if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, Some(clip)) {
                     engine.send(EngineCommand::Inspect { seq, target });
@@ -1128,7 +1108,6 @@ fn handle_key(
         return;
     }
 
-    let items = ui.filtered_torrents(snap);
     match (sym, utf8) {
         (XKB_F1, _) => {
             ui.main_menu_open = false;
@@ -1143,62 +1122,42 @@ fn handle_key(
         (_, "3") => ui.filter = FilterTab::Seeding,
         (_, "4") => ui.filter = FilterTab::Paused,
         (_, "i") => {
-            ui.inspector_open = !ui.inspector_open;
-            if ui.inspector_open && ui.selected_id.is_none() {
-                ui.selected_id = items.first().map(|t| t.id);
+            // Of several, it's about the last one.
+            let one = ui.selection.single().is_some();
+            ui.inspector_open = !(ui.inspector_open && one);
+            if !one && let Some(id) = ui.selection.at().or(ui.listed(snap).first().copied()) {
+                ui.selection.only(id);
             }
         }
         (_, "q") => *running = false,
-        (XKB_DOWN, _) | (_, "j") => {
-            if !items.is_empty() {
-                let next_idx = ui
-                    .selected_id
-                    .and_then(|id| items.iter().position(|t| t.id == id))
-                    .map(|i| (i + 1).min(items.len() - 1))
-                    .unwrap_or(0);
-                ui.selected_id = Some(items[next_idx].id);
+        (XKB_DOWN, _) | (_, "j") | (XKB_UP, _) | (_, "k") => {
+            let by = if sym == XKB_DOWN || utf8 == "j" { 1 } else { -1 };
+            if let Some(row) = ui.selection.step(by, mods.shift, &ui.listed(snap)) {
+                ui.reveal(row);
             }
         }
-        (XKB_UP, _) | (_, "k") => {
-            if !items.is_empty() {
-                let prev_idx = ui
-                    .selected_id
-                    .and_then(|id| items.iter().position(|t| t.id == id))
-                    .map(|i| i.saturating_sub(1))
-                    .unwrap_or(0);
-                ui.selected_id = Some(items[prev_idx].id);
-            }
-        }
-        (XKB_SPACE, _) => {
-            if let Some(id) = ui.selected_id
-                && let Some(t) = snap.torrents.iter().find(|x| x.id == id)
-            {
-                if t.phase == TorrentPhase::Paused {
-                    engine.send(EngineCommand::Resume(id));
-                } else {
-                    engine.send(EngineCommand::Pause(id));
-                }
-            }
-        }
-        (XKB_RETURN, _) | (_, "o") => {
-            if let Some(id) = ui.selected_id
-                && let Some(t) = snap.torrents.iter().find(|x| x.id == id)
-            {
-                open_folder(&t.output_folder);
-            }
-        }
-        (XKB_DELETE, _) | (_, "d") => {
-            if let Some(id) = ui.selected_id
-                && let Some(t) = snap.torrents.iter().find(|x| x.id == id)
-            {
-                ui.modal = Some(Modal::Delete {
-                    torrent_id: id,
-                    name: t.name.clone(),
-                    delete_files: false,
-                });
-            }
-        }
+        (XKB_SPACE, _) => pause_or_resume(engine, &ui.chosen(snap)),
+        (XKB_RETURN, _) | (_, "o") => open_folders(&ui.chosen(snap)),
+        (XKB_DELETE, _) | (_, "d") => ui.ask_to_remove(&ui.chosen(snap)),
         _ => {}
+    }
+}
+
+/// Pauses those that run. Only where none does, they all go on.
+fn pause_or_resume(engine: &EngineHandle, what: &[&TorrentView]) {
+    let running: Vec<usize> = what.iter().filter(|t| t.phase != TorrentPhase::Paused).map(|t| t.id).collect();
+    if !running.is_empty() {
+        engine.send(EngineCommand::Pause(running));
+    } else if !what.is_empty() {
+        engine.send(EngineCommand::Resume(what.iter().map(|t| t.id).collect()));
+    }
+}
+
+/// Each folder once.
+fn open_folders(what: &[&TorrentView]) {
+    let folders: BTreeSet<_> = what.iter().map(|t| &t.output_folder).collect();
+    for f in folders {
+        open_folder(f);
     }
 }
 

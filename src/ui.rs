@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,6 +7,7 @@ use crate::config::{AppConfig, CloseAction, format_bytes, format_eta, format_spe
 use crate::engine::{EngineSnapshot, PreviewFile, TorrentPhase, TorrentPreview, TorrentView};
 use crate::ffi::{Context, Layer, set_smoothing};
 use crate::icons::{self, Icon};
+use crate::selection::Selection;
 use crate::theme::{Rgba, Theme};
 use crate::wayland::CursorShape;
 
@@ -164,7 +165,7 @@ pub enum Modal {
         total_dir_count: usize,
     },
     Delete {
-        torrent_id: usize,
+        ids: Vec<usize>,
         name: String,
         delete_files: bool,
     },
@@ -185,10 +186,17 @@ pub enum Modal {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// About what's selected.
 pub struct ContextMenu {
     pub x: f64,
     pub y: f64,
-    pub torrent_id: usize,
+}
+
+/// A frame drawn over the list with the pointer. `from` moves with the list.
+pub struct Band {
+    from: (f64, f64),
+    kept: BTreeSet<usize>,
+    on: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,6 +220,7 @@ pub enum HitAction {
     FocusSearch,
     ClearSearch,
     SelectTorrent(usize),
+    ListGround,
     ToggleTorrentPause(usize),
     OpenTorrentFolder(usize),
     PromptDeleteTorrent(usize),
@@ -222,7 +231,7 @@ pub enum HitAction {
     InspectorToggleDir { torrent_id: usize, dir_key: String },
     SelectAllTorrentFiles(usize),
     ToggleAltSpeed,
-    ContextAction { torrent_id: usize, idx: usize },
+    ContextAction(usize),
     ModalFocus(usize),
     ModalBrowseFile,
     ModalPasteTarget,
@@ -251,7 +260,10 @@ pub struct UiState {
     pub filter: FilterTab,
     pub search: TextField,
     pub search_focused: bool,
-    pub selected_id: Option<usize>,
+    pub selection: Selection,
+    band: Option<Band>,
+    /// Where the rows are, how far one is from the next, and how far they scroll.
+    list: (Rect, f64, f64),
     pub scroll_y: f64,
     pub scroll_target: f64,
     pub inspector_open: bool,
@@ -304,7 +316,9 @@ impl UiState {
             filter: FilterTab::All,
             search: TextField::new(""),
             search_focused: false,
-            selected_id: None,
+            selection: Selection::default(),
+            band: None,
+            list: (Rect::new(0.0, 0.0, 0.0, 0.0), 1.0, 0.0),
             scroll_y: 0.0,
             scroll_target: 0.0,
             inspector_open: cfg.show_inspector,
@@ -375,9 +389,9 @@ impl UiState {
         }
 
         // 1. Inspector slide + fade (180ms in / 150ms out)
-        let want_inspector = self.inspector_open && self.selected_id.is_some();
-        if want_inspector {
-            self.last_inspected_id = self.selected_id;
+        let single = self.selection.single();
+        if self.inspector_open && single.is_some() {
+            self.last_inspected_id = single;
             self.inspector_closing = false;
             if self.inspector_t < 1.0 {
                 self.inspector_t = (self.inspector_t + part(ANIM_IN)).min(1.0);
@@ -431,7 +445,21 @@ impl UiState {
             moving = true;
         }
 
-        // 4. Smooth scrolling + bowu auto-hiding scrollbar
+        // 4. A frame held past the end of the list takes it along
+        if self.band.as_ref().is_some_and(|b| b.on) {
+            let (area, _, most) = self.list;
+            let past = (self.mouse_y - area.y).min(0.0) + (self.mouse_y - area.y - area.h).max(0.0);
+            let to = (self.scroll_y + past.clamp(-80.0, 80.0) * 12.0 * dt as f64).clamp(0.0, most);
+            if past != 0.0 && to != self.scroll_y {
+                self.scroll_y = to;
+                self.scroll_target = to;
+                self.scrollbar_until = Some(now + SCROLLBAR_REST);
+                moving = true;
+            }
+            self.stretch_band(snap);
+        }
+
+        // 5. Smooth scrolling + bowu auto-hiding scrollbar
         let diff = self.scroll_target - self.scroll_y;
         if diff.abs() > 0.25 && motion > 0.0 {
             let alpha = 1.0 - (-18.0 * (dt / motion) as f64).exp();
@@ -454,7 +482,7 @@ impl UiState {
             moving = true;
         }
 
-        // 5. Smooth progress bar interpolation
+        // 6. Smooth progress bar interpolation
         let p_alpha = 1.0 - (-10.0 * (dt / motion.max(0.001)) as f64).exp();
         for t in &snap.torrents {
             let target = t.progress_ratio();
@@ -526,6 +554,69 @@ impl UiState {
             .filter(|t| self.filter.matches(t))
             .filter(|t| q.is_empty() || t.name.to_lowercase().contains(&q))
             .collect()
+    }
+
+    /// The tasks as they're listed.
+    pub fn listed(&self, snap: &EngineSnapshot) -> Vec<usize> {
+        self.filtered_torrents(snap).iter().map(|t| t.id).collect()
+    }
+
+    /// The selected ones, as they're listed.
+    pub fn chosen<'a>(&self, snap: &'a EngineSnapshot) -> Vec<&'a TorrentView> {
+        let mut v = self.filtered_torrents(snap);
+        v.retain(|t| self.selection.contains(t.id));
+        v
+    }
+
+    /// What a button in a task's row is about: all that's selected, if it's among them.
+    pub fn group<'a>(&self, id: usize, snap: &'a EngineSnapshot) -> Vec<&'a TorrentView> {
+        if self.selection.contains(id) { self.chosen(snap) } else { snap.torrents.iter().filter(|t| t.id == id).collect() }
+    }
+
+    pub fn ask_to_remove(&mut self, what: &[&TorrentView]) {
+        if !what.is_empty() {
+            self.modal = Some(Modal::Delete {
+                ids: what.iter().map(|t| t.id).collect(),
+                // As many as could be read in one line.
+                name: what.iter().take(8).map(|t| t.name.as_str()).collect::<Vec<_>>().join("、"),
+                delete_files: false,
+            });
+        }
+    }
+
+    /// Scrolls just as far as it takes to see a row.
+    pub fn reveal(&mut self, row: usize) {
+        let (area, each, _) = self.list;
+        let top = row as f64 * each;
+        self.scroll_target = self.scroll_target.min(top).max(top + each - ROW_GAP - area.h).max(0.0);
+    }
+
+    /// The pointer went down in the list. A frame starts here once it moves on.
+    pub fn start_band(&mut self, kept: BTreeSet<usize>) {
+        self.band = Some(Band { from: (self.mouse_x, self.mouse_y + self.scroll_y), kept, on: false });
+    }
+
+    /// Whether there was one to be seen.
+    pub fn end_band(&mut self) -> bool {
+        self.band.take().is_some_and(|b| b.on)
+    }
+
+    /// Takes the frame to where the pointer is, and selects what's in it.
+    pub fn stretch_band(&mut self, snap: &EngineSnapshot) {
+        let (x, y) = (self.mouse_x, self.mouse_y + self.scroll_y);
+        let Some(b) = &mut self.band else { return };
+        if !b.on && (x - b.from.0).hypot(y - b.from.1) < 6.0 {
+            return;
+        }
+        b.on = true;
+        self.last_click = None;
+        let (area, each, _) = self.list;
+        let order = self.listed(snap);
+        let Some(b) = &self.band else { return };
+        let (top, end) = (b.from.1.min(y) - area.y, b.from.1.max(y) - area.y);
+        let first = ((top + ROW_GAP) / each).floor().max(0.0) as usize;
+        let after = ((end / each).ceil().max(0.0) as usize).min(order.len());
+        self.selection.frame(&b.kept, order.get(first..after).unwrap_or(&[]), y < b.from.1);
     }
 
     pub fn hit_test(&self, x: f64, y: f64) -> Option<&HitBox> {
@@ -944,7 +1035,7 @@ impl UiState {
         self.icon_button(cr, menu, m.item, Icon::Menu, theme.text, lit, HitAction::ToggleMainMenu, theme);
         self.main_menu_at = menu;
         let mut right = menu.x;
-        if self.selected_id.is_some() {
+        if self.selection.single().is_some() {
             let r = button(right - 2.0);
             let lit = self.inspector_open.then_some(theme.selected);
             self.icon_button(cr, r, m.item, Icon::Info, theme.text, lit, HitAction::ToggleInspector, theme);
@@ -1009,6 +1100,10 @@ impl UiState {
         let max_scroll = (content_h - area.h).max(0.0);
         self.scroll_target = self.scroll_target.clamp(0.0, max_scroll);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.list = (area, row_h + ROW_GAP, max_scroll);
+        self.push_hit(card, HitAction::ListGround, CursorShape::Default);
+        let many = self.selection.len() > 1;
+        let running = many && self.chosen(snap).iter().any(|t| t.phase != TorrentPhase::Paused);
 
         cr.save();
         cr.clip_rect(area.x, area.y, area.w, area.h);
@@ -1034,7 +1129,7 @@ impl UiState {
                 continue;
             }
             let row = Rect::new(area.x, y, area.w, row_h);
-            let selected = self.selected_id == Some(t.id);
+            let selected = self.selection.contains(t.id);
             let in_sight = area.contains(self.mouse_x, self.mouse_y);
             let hovered = in_sight && self.hot(row);
             if selected || hovered {
@@ -1043,14 +1138,15 @@ impl UiState {
 
             let (color, status) = match t.phase {
                 TorrentPhase::Downloading => (theme.accent, "下载中"),
-                TorrentPhase::Initializing => (theme.warning, "连接中"),
-                TorrentPhase::Seeding => (theme.success, "做种中"),
+                TorrentPhase::Initializing => (theme.dim, "连接中"),
+                TorrentPhase::Seeding => (theme.done, "做种中"),
                 TorrentPhase::Paused => (theme.off, "已暂停"),
                 TorrentPhase::Error => (theme.danger, "错误"),
             };
 
             let button = m.high(34.0);
-            let show_actions = hovered || selected;
+            // One row of buttons for all of them, where the pointer is.
+            let show_actions = (hovered || (selected && !many)) && !self.band.as_ref().is_some_and(|b| b.on);
             let x = row.x + 12.0;
             let mut right = row.x + row.w - 12.0;
             if show_actions {
@@ -1096,7 +1192,7 @@ impl UiState {
             }
             if show_actions {
                 let mut r = Rect::new(right + 8.0, row.y + (row_h - button) * 0.5, button, button);
-                let paused = t.phase == TorrentPhase::Paused;
+                let paused = if many && selected { !running } else { t.phase == TorrentPhase::Paused };
                 for (icon, action) in [
                     (if paused { Icon::Play } else { Icon::Pause }, HitAction::ToggleTorrentPause(t.id)),
                     (Icon::Folder, HitAction::OpenTorrentFolder(t.id)),
@@ -1116,6 +1212,16 @@ impl UiState {
             }
         }
 
+        if let Some(b) = self.band.as_ref().filter(|b| b.on) {
+            let (x, y) = (self.mouse_x.clamp(area.x, area.x + area.w), self.mouse_y.clamp(area.y, area.y + area.h));
+            let (x0, y0) = (b.from.0.clamp(area.x, area.x + area.w), (b.from.1 - self.scroll_y).clamp(area.y - 8.0, area.y + area.h + 8.0));
+            let r = Rect::new(x.min(x0), y.min(y0), (x - x0).abs(), (y - y0).abs());
+            if r.w > 1.0 && r.h > 1.0 {
+                let radius = 4f64.min(r.w * 0.5).min(r.h * 0.5);
+                cr.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, theme.accent.with_alpha(51));
+                cr.border(r.x, r.y, r.w, r.h, radius, 1.0, theme.accent);
+            }
+        }
         if self.scrollbar_t > 0.01 {
             draw_scrollbar(cr, area, self.scroll_y, content_h, 0.22 * ease_in_cubic(self.scrollbar_t), theme);
         }
@@ -1124,7 +1230,7 @@ impl UiState {
 
     /// `full` is how high it is once it's all there.
     fn draw_inspector(&mut self, cr: &Context, card: Rect, full: f64, theme: &Theme, snap: &EngineSnapshot) {
-        let Some(tid) = self.selected_id.or(self.last_inspected_id) else { return };
+        let Some(tid) = self.selection.single().or(self.last_inspected_id) else { return };
         let Some(t) = snap.torrents.iter().find(|x| x.id == tid) else { return };
         let m = &theme.m;
         draw_card(cr, card, theme);
@@ -1361,7 +1467,9 @@ impl UiState {
             cr.draw_text_vcentered(toast, left, mid, m.small, theme.text, false, Some((w * 0.55).max(140.0)));
             cr.restore();
         } else if !snap.torrents.is_empty() {
-            cr.draw_text_vcentered(&format!("{} 个任务", snap.torrents.len()), left, mid, m.small, theme.dim, false, None);
+            let (n, all) = (self.selection.len(), snap.torrents.len());
+            let count = if n > 1 { format!("已选 {n} / {all} 个任务") } else { format!("{all} 个任务") };
+            cr.draw_text_vcentered(&count, left, mid, m.small, theme.dim, false, None);
         }
 
         if snap.torrents.is_empty() && !cfg.alt_speed_enabled {
@@ -1376,7 +1484,7 @@ impl UiState {
             let wide = cr.measure_text(label, m.small, false).0 + 16.0;
             let r = Rect::new(x - 12.0 - wide, mid - high * 0.5, wide, high);
             cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, if self.hot(r) { theme.hover } else { theme.field });
-            cr.draw_text_centered(label, r.x + r.w * 0.5, mid, m.small, theme.warning, false);
+            cr.draw_text_centered(label, r.x + r.w * 0.5, mid, m.small, theme.text, false);
             self.push_hit(r, HitAction::ToggleAltSpeed, CursorShape::Pointer);
         }
     }
@@ -1387,17 +1495,23 @@ impl UiState {
         let m = &theme.m;
         let item = |icon, label, hint, action| MenuEntry::Item { icon, label, hint, action, ticked: false, danger: false };
         let entries = match menu {
-            OpenMenu::Context(c) => {
-                let t = snap.torrents.iter().find(|t| t.id == c.torrent_id)?;
-                let act = |idx| HitAction::ContextAction { torrent_id: c.torrent_id, idx };
-                vec![
-                    if t.phase == TorrentPhase::Paused { item(Icon::Play, "继续任务", "空格", act(0)) } else { item(Icon::Pause, "暂停任务", "空格", act(0)) },
+            OpenMenu::Context(_) => {
+                let what = self.chosen(snap);
+                if what.is_empty() {
+                    return None;
+                }
+                let act = HitAction::ContextAction;
+                let mut v = vec![
+                    if what.iter().all(|t| t.phase == TorrentPhase::Paused) { item(Icon::Play, "继续任务", "空格", act(0)) } else { item(Icon::Pause, "暂停任务", "空格", act(0)) },
                     item(Icon::Folder, "打开所在目录", "Enter", act(1)),
                     item(Icon::Copy, "复制磁力链接", "", act(2)),
-                    item(Icon::Select, "选择下载文件", "", act(3)),
-                    MenuEntry::Line,
-                    MenuEntry::Item { icon: Icon::Trash, label: "移除任务…", hint: "Delete", action: act(4), ticked: false, danger: true },
-                ]
+                ];
+                if what.len() == 1 {
+                    v.push(item(Icon::Select, "选择下载文件", "", act(3)));
+                }
+                v.push(MenuEntry::Line);
+                v.push(MenuEntry::Item { icon: Icon::Trash, label: "移除任务…", hint: "Delete", action: act(4), ticked: false, danger: true });
+                v
             }
             OpenMenu::Main => {
                 let mut v = vec![item(Icon::Add, "添加任务", "Ctrl+O", HitAction::OpenAdd)];
@@ -1582,8 +1696,9 @@ impl UiState {
                 };
                 self.answers(cr, &d, vec![("取消", Look::Plain, HitAction::ModalCancel), ok], theme);
             }
-            Modal::Delete { name, delete_files, .. } => {
-                let d = self.dialog(cr, w, h, 460.0, line + GAP + CHECK, "移除任务？", theme);
+            Modal::Delete { ids, name, delete_files } => {
+                let title = if ids.len() == 1 { "移除任务？".to_string() } else { format!("移除 {} 个任务？", ids.len()) };
+                let d = self.dialog(cr, w, h, 460.0, line + GAP + CHECK, &title, theme);
                 cr.draw_text_vcentered(name, d.x, d.y + line * 0.5, m.size, theme.dim, false, Some(d.w));
                 self.check(cr, d.x, d.y + line + GAP, *delete_files, "同时删除本地文件", theme);
                 let ok = if *delete_files { ("删除", Look::Danger, HitAction::ModalConfirm) } else { ("移除", Look::Main, HitAction::ModalConfirm) };
@@ -1653,6 +1768,8 @@ impl UiState {
                     ("添加任务", "Ctrl+O"),
                     ("粘贴磁力链接", "Ctrl+V"),
                     ("搜索任务", "/"),
+                    ("多选", "Ctrl / Shift"),
+                    ("全选", "Ctrl+A"),
                     ("暂停 / 继续", "空格"),
                     ("显示 / 隐藏详情", "I"),
                     ("移除任务", "Delete"),

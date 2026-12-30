@@ -27,7 +27,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use crate::ffi::{Context, Surface, Xkb};
+use crate::ffi::{Context, Mods, Surface, Xkb};
 
 pub const BTN_LEFT: u32 = 0x110;
 pub const BTN_RIGHT: u32 = 0x111;
@@ -59,13 +59,13 @@ pub enum WlEvent {
     PointerEnter { x: f64, y: f64 },
     PointerLeave,
     PointerMotion { x: f64, y: f64 },
-    PointerButton { button: u32, pressed: bool },
+    PointerButton { button: u32, pressed: bool, mods: Mods },
     PointerAxis { dy: f64 },
     Key {
         sym: u32,
         utf8: String,
         pressed: bool,
-        ctrl: bool,
+        mods: Mods,
     },
     ImePreedit(String),
     ImeCommit(String),
@@ -281,7 +281,7 @@ impl SeatEntry {
             sym: self.xkb.key_sym(key),
             utf8: if pressed { self.xkb.key_utf8(key) } else { String::new() },
             pressed,
-            ctrl: self.xkb.ctrl(),
+            mods: self.xkb.mods(),
         }
     }
 }
@@ -1035,7 +1035,9 @@ impl Dispatch<wl_pointer::WlPointer, usize> for WlState {
                 state: WEnum::Value(btn_state),
                 ..
             } => {
+                let mods = state.seats.get(idx).map(|s| s.xkb.mods()).unwrap_or_default();
                 state.events.push(WlEvent::PointerButton {
+                    mods,
                     button,
                     pressed: btn_state == wl_pointer::ButtonState::Pressed,
                 });
@@ -1094,6 +1096,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, usize> for WlState {
             }
             wl_keyboard::Event::Leave { .. } => {
                 entry.repeat = None;
+                // They're sent again with the next focus.
+                entry.xkb.update_mods(0, 0, 0, 0);
             }
             wl_keyboard::Event::Key {
                 key,

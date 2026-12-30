@@ -1214,9 +1214,16 @@ impl Xkb {
         unsafe { xkb_state_mod_name_is_active(self.state, name.as_ptr(), 8) == 1 }
     }
 
-    pub fn ctrl(&self) -> bool {
-        self.mod_active(c"Control")
+    pub fn mods(&self) -> Mods {
+        Mods { ctrl: self.mod_active(c"Control"), shift: self.mod_active(c"Shift") }
     }
+}
+
+/// Which of the keys that change what others do are down.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
 }
 
 impl Drop for Xkb {

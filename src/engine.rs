@@ -127,12 +127,12 @@ pub enum EngineCommand {
         seq: u64,
         target: String,
     },
-    Pause(usize),
-    Resume(usize),
+    Pause(Vec<usize>),
+    Resume(Vec<usize>),
     PauseAll,
     ResumeAll,
     Delete {
-        id: usize,
+        ids: Vec<usize>,
         delete_files: bool,
     },
     ToggleFile {
@@ -280,15 +280,15 @@ impl EngineHandle {
                                             signal_fd(wake_raw_fd);
                                         });
                                     }
-                                    EngineCommand::Pause(id) => {
-                                        if let Some(h) = session.get(TorrentIdOrHash::Id(id)) {
+                                    EngineCommand::Pause(ids) => {
+                                        for h in ids.into_iter().filter_map(|id| session.get(TorrentIdOrHash::Id(id))) {
                                             let _ = session.pause(&h).await;
                                         }
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, None);
                                         signal_fd(wake_raw_fd);
                                     }
-                                    EngineCommand::Resume(id) => {
-                                        if let Some(h) = session.get(TorrentIdOrHash::Id(id)) {
+                                    EngineCommand::Resume(ids) => {
+                                        for h in ids.into_iter().filter_map(|id| session.get(TorrentIdOrHash::Id(id))) {
                                             let _ = session.unpause(&h).await;
                                         }
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, None);
@@ -310,14 +310,20 @@ impl EngineHandle {
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, Some("已恢复全部任务".into()));
                                         signal_fd(wake_raw_fd);
                                     }
-                                    EngineCommand::Delete { id, delete_files } => {
-                                        let res = session.delete(TorrentIdOrHash::Id(id), delete_files).await;
-                                        speed_hist.remove(&id);
-                                        known_finished.remove(&id);
-                                        let msg = match res {
-                                            Ok(()) => Some(if delete_files { "已删除任务及本地文件".into() } else { "已移除任务".into() }),
-                                            Err(e) => Some(format!("删除失败: {e}")),
-                                        };
+                                    EngineCommand::Delete { ids, delete_files } => {
+                                        let n = ids.len();
+                                        let mut failed = None;
+                                        for id in ids {
+                                            if let Err(e) = session.delete(TorrentIdOrHash::Id(id), delete_files).await {
+                                                failed = Some(format!("删除失败: {e}"));
+                                            }
+                                            speed_hist.remove(&id);
+                                            known_finished.remove(&id);
+                                        }
+                                        let what = if n == 1 { "任务".to_string() } else { format!(" {n} 个任务") };
+                                        let msg = Some(failed.unwrap_or_else(|| {
+                                            if delete_files { format!("已删除{what}及本地文件") } else { format!("已移除{what}") }
+                                        }));
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, msg);
                                         signal_fd(wake_raw_fd);
                                     }
