@@ -91,9 +91,8 @@ impl Selection {
             return;
         }
         self.ids = order.iter().copied().filter(|id| self.ids.contains(id)).collect();
-        for id in [&mut self.at, &mut self.anchor] {
-            *id = id.filter(|id| order.contains(id));
-        }
+        self.anchor = self.anchor.filter(|id| order.contains(id));
+        self.at = self.at.filter(|id| order.contains(id)).or(self.anchor);
     }
 }
 
@@ -152,6 +151,11 @@ mod tests {
         assert_eq!(ids(&s), [3, 1]);
         s.click(1, false, true, &[3, 1]);
         assert_eq!(ids(&s), [1]);
+        s.only(9);
+        s.click(4, false, true, &ORDER);
+        s.keep(&[7, 3, 9, 1]);
+        s.step(1, true, &[7, 3, 9, 1]);
+        assert_eq!(ids(&s), [9, 1]);
         s.keep(&[3]);
         assert!(s.is_empty() && s.at().is_none());
     }

@@ -195,6 +195,8 @@ pub struct ContextMenu {
 /// A frame drawn over the list with the pointer. `from` moves with the list.
 pub struct Band {
     from: (f64, f64),
+    /// Where that was in the window, which scrolling doesn't change.
+    pressed: (f64, f64),
     kept: BTreeSet<usize>,
     on: bool,
 }
@@ -390,7 +392,12 @@ impl UiState {
 
         // 1. Inspector slide + fade (180ms in / 150ms out)
         let single = self.selection.single();
-        if self.inspector_open && single.is_some() {
+        if self.band.is_some() {
+            // The list stays as high as it is while the pointer is down in it.
+            if self.inspector_open && single.is_some() && self.inspector_t > 0.0 {
+                self.last_inspected_id = single;
+            }
+        } else if self.inspector_open && single.is_some() {
             self.last_inspected_id = single;
             self.inspector_closing = false;
             if self.inspector_t < 1.0 {
@@ -593,19 +600,25 @@ impl UiState {
 
     /// The pointer went down in the list. A frame starts here once it moves on.
     pub fn start_band(&mut self, kept: BTreeSet<usize>) {
-        self.band = Some(Band { from: (self.mouse_x, self.mouse_y + self.scroll_y), kept, on: false });
+        self.band = Some(Band { from: (self.mouse_x, self.mouse_y + self.scroll_y), pressed: (self.mouse_x, self.mouse_y), kept, on: false });
     }
 
-    /// Whether there was one to be seen.
     pub fn end_band(&mut self) -> bool {
-        self.band.take().is_some_and(|b| b.on)
+        self.band.take().is_some()
+    }
+
+    /// Back to what was kept.
+    pub fn cancel_band(&mut self) -> bool {
+        let Some(b) = self.band.take_if(|b| b.on) else { return false };
+        self.selection.frame(&b.kept, &[], false);
+        true
     }
 
     /// Takes the frame to where the pointer is, and selects what's in it.
     pub fn stretch_band(&mut self, snap: &EngineSnapshot) {
         let (x, y) = (self.mouse_x, self.mouse_y + self.scroll_y);
         let Some(b) = &mut self.band else { return };
-        if !b.on && (x - b.from.0).hypot(y - b.from.1) < 6.0 {
+        if !b.on && (x - b.pressed.0).hypot(self.mouse_y - b.pressed.1) < 6.0 {
             return;
         }
         b.on = true;
@@ -1103,7 +1116,7 @@ impl UiState {
         self.list = (area, row_h + ROW_GAP, max_scroll);
         self.push_hit(card, HitAction::ListGround, CursorShape::Default);
         let many = self.selection.len() > 1;
-        let running = many && self.chosen(snap).iter().any(|t| t.phase != TorrentPhase::Paused);
+        let running = many && self.chosen(snap).iter().any(|t| t.phase.runs());
 
         cr.save();
         cr.clip_rect(area.x, area.y, area.w, area.h);
@@ -1192,7 +1205,7 @@ impl UiState {
             }
             if show_actions {
                 let mut r = Rect::new(right + 8.0, row.y + (row_h - button) * 0.5, button, button);
-                let paused = if many && selected { !running } else { t.phase == TorrentPhase::Paused };
+                let paused = if many && selected { !running } else { !t.phase.runs() };
                 for (icon, action) in [
                     (if paused { Icon::Play } else { Icon::Pause }, HitAction::ToggleTorrentPause(t.id)),
                     (Icon::Folder, HitAction::OpenTorrentFolder(t.id)),
@@ -1230,7 +1243,7 @@ impl UiState {
 
     /// `full` is how high it is once it's all there.
     fn draw_inspector(&mut self, cr: &Context, card: Rect, full: f64, theme: &Theme, snap: &EngineSnapshot) {
-        let Some(tid) = self.selection.single().or(self.last_inspected_id) else { return };
+        let Some(tid) = self.last_inspected_id.or(self.selection.single()) else { return };
         let Some(t) = snap.torrents.iter().find(|x| x.id == tid) else { return };
         let m = &theme.m;
         draw_card(cr, card, theme);
@@ -1502,7 +1515,7 @@ impl UiState {
                 }
                 let act = HitAction::ContextAction;
                 let mut v = vec![
-                    if what.iter().all(|t| t.phase == TorrentPhase::Paused) { item(Icon::Play, "继续任务", "空格", act(0)) } else { item(Icon::Pause, "暂停任务", "空格", act(0)) },
+                    if !what.iter().any(|t| t.phase.runs()) { item(Icon::Play, "继续任务", "空格", act(0)) } else { item(Icon::Pause, "暂停任务", "空格", act(0)) },
                     item(Icon::Folder, "打开所在目录", "Enter", act(1)),
                     item(Icon::Copy, "复制磁力链接", "", act(2)),
                 ];

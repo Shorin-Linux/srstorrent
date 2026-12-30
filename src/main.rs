@@ -484,6 +484,7 @@ fn main() {
 
             if hide_window {
                 ui.modal = None;
+                ui.end_band();
                 window = None;
             } else {
                 // Always refresh UI on periodic engine tick when active
@@ -967,6 +968,13 @@ fn handle_key(
     hide_window: &mut bool,
 ) {
     let ctrl = mods.ctrl;
+    if sym == XKB_ESCAPE && ui.cancel_band() {
+        return;
+    }
+    // Shift, Ctrl and the like go with a frame. Others end it.
+    if !(0xffe1..=0xffee).contains(&sym) {
+        ui.end_band();
+    }
     if sym == XKB_ESCAPE {
         if ui.modal.is_some() {
             ui.modal = None;
@@ -1086,6 +1094,9 @@ fn handle_key(
         return;
     }
 
+    // It's about what's selected, which can change now.
+    ui.context_menu = None;
+
     // Global & vim-like shortcuts
     if ctrl {
         if sym_is_ascii(sym, b'a') {
@@ -1145,7 +1156,7 @@ fn handle_key(
 
 /// Pauses those that run. Only where none does, they all go on.
 fn pause_or_resume(engine: &EngineHandle, what: &[&TorrentView]) {
-    let running: Vec<usize> = what.iter().filter(|t| t.phase != TorrentPhase::Paused).map(|t| t.id).collect();
+    let running: Vec<usize> = what.iter().filter(|t| t.phase.runs()).map(|t| t.id).collect();
     if !running.is_empty() {
         engine.send(EngineCommand::Pause(running));
     } else if !what.is_empty() {
@@ -1153,10 +1164,10 @@ fn pause_or_resume(engine: &EngineHandle, what: &[&TorrentView]) {
     }
 }
 
-/// Each folder once.
+/// Each folder once, and not a screen full of them.
 fn open_folders(what: &[&TorrentView]) {
     let folders: BTreeSet<_> = what.iter().map(|t| &t.output_folder).collect();
-    for f in folders {
+    for f in folders.into_iter().take(6) {
         open_folder(f);
     }
 }

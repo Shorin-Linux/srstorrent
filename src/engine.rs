@@ -23,6 +23,13 @@ pub enum TorrentPhase {
     Error,
 }
 
+impl TorrentPhase {
+    /// One in error doesn't: it's started again, not paused.
+    pub fn runs(self) -> bool {
+        !matches!(self, Self::Paused | Self::Error)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TorrentFileEntry {
     pub index: usize,
@@ -312,18 +319,22 @@ impl EngineHandle {
                                     }
                                     EngineCommand::Delete { ids, delete_files } => {
                                         let n = ids.len();
-                                        let mut failed = None;
+                                        let (mut failed, mut why) = (0, String::new());
                                         for id in ids {
                                             if let Err(e) = session.delete(TorrentIdOrHash::Id(id), delete_files).await {
-                                                failed = Some(format!("删除失败: {e}"));
+                                                failed += 1;
+                                                why = e.to_string();
                                             }
                                             speed_hist.remove(&id);
                                             known_finished.remove(&id);
                                         }
                                         let what = if n == 1 { "任务".to_string() } else { format!(" {n} 个任务") };
-                                        let msg = Some(failed.unwrap_or_else(|| {
-                                            if delete_files { format!("已删除{what}及本地文件") } else { format!("已移除{what}") }
-                                        }));
+                                        let msg = Some(match (failed, n) {
+                                            (0, _) if delete_files => format!("已删除{what}及本地文件"),
+                                            (0, _) => format!("已移除{what}"),
+                                            (_, 1) => format!("删除失败: {why}"),
+                                            _ => format!("{n} 个中有 {failed} 个删除失败: {why}"),
+                                        });
                                         refresh_snapshot(&session, &snap_clone, &mut speed_hist, &mut known_finished, false, msg);
                                         signal_fd(wake_raw_fd);
                                     }
