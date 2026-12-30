@@ -281,7 +281,7 @@ pub struct UiState {
     modal_t: f32,
     closing_modal: Option<Modal>,
     /// The menu that was drawn last, and the one before it while it's on its way out.
-    shown_menu: Option<OpenMenu>,
+    shown_menu: Option<(OpenMenu, MenuLayout)>,
     leaving: Option<Leaving>,
     main_menu_at: Rect,
     scrollbar_until: Option<Instant>,
@@ -434,7 +434,7 @@ impl UiState {
         // 4. Smooth scrolling + bowu auto-hiding scrollbar
         let diff = self.scroll_target - self.scroll_y;
         if diff.abs() > 0.25 && motion > 0.0 {
-            let alpha = 1.0 - (-18.0_f64 * dt as f64).exp();
+            let alpha = 1.0 - (-18.0 * (dt / motion) as f64).exp();
             self.scroll_y += diff * alpha;
             moving = true;
         } else {
@@ -455,7 +455,7 @@ impl UiState {
         }
 
         // 5. Smooth progress bar interpolation
-        let p_alpha = 1.0 - (-10.0_f64 * dt as f64).exp();
+        let p_alpha = 1.0 - (-10.0 * (dt / motion.max(0.001)) as f64).exp();
         for t in &snap.torrents {
             let target = t.progress_ratio();
             let cur = self.visual_progress.entry(t.id).or_insert(target);
@@ -473,7 +473,8 @@ impl UiState {
         // 6. Toast fade window
         if let Some((_, at)) = &self.toast {
             let el = at.elapsed().as_secs_f32();
-            if el < ANIM_IN || (el >= 3.85 && el < 4.0) {
+            let motion = motion.min(5.0);
+            if el < ANIM_IN * motion || (el >= 4.0 - ANIM_OUT * motion && el < 4.0) {
                 moving = true;
             }
         }
@@ -502,15 +503,17 @@ impl UiState {
         let Some((_, at)) = self.toast.as_ref() else {
             return 0.0;
         };
+        // Long ones still leave it some time to be read.
+        let motion = self.motion.min(5.0);
         let el = at.elapsed().as_secs_f32();
         if el >= 4.0 {
             0.0
         } else if self.motion <= 0.0 {
             1.0
-        } else if el < ANIM_IN {
-            ease_in_cubic((el + 0.008) / ANIM_IN)
-        } else if el > 4.0 - ANIM_OUT {
-            ease_out_quad((4.0 - el) / ANIM_OUT)
+        } else if el < (ANIM_IN * motion) {
+            ease_in_cubic((el + 0.008) / (ANIM_IN * motion))
+        } else if el > 4.0 - (ANIM_OUT * motion) {
+            ease_out_quad((4.0 - el) / (ANIM_OUT * motion))
         } else {
             1.0
         }
@@ -870,11 +873,10 @@ impl UiState {
             Some(c) => Some(OpenMenu::Context(c.clone())),
             None => self.main_menu_open.then_some(OpenMenu::Main),
         };
-        if self.shown_menu != open {
+        if self.shown_menu.as_ref().map(|s| &s.0) != open.as_ref() {
             self.leaving = None;
-            if let Some(old) = self.shown_menu.take()
+            if let Some((_, layout)) = self.shown_menu.take()
                 && self.motion > 0.0
-                && let Some(layout) = self.lay_menu(cr, w, h, theme, cfg, snap, &old)
             {
                 const SHADOW: f64 = MENU_SHADOW * 1.25 + 2.0;
                 let r = layout.rect;
@@ -886,7 +888,6 @@ impl UiState {
                 self.leaving = picture.map(|picture| Leaving { picture, at: layout.at, t: 0.0 });
                 self.animating |= self.leaving.is_some();
             }
-            self.shown_menu = open.clone();
         }
         if let Some(l) = &self.leaving {
             // Quickly at first.
@@ -898,6 +899,7 @@ impl UiState {
         {
             self.still = self.modal.is_some();
             self.draw_menu(cr, theme, &layout);
+            self.shown_menu = Some((menu, layout));
         }
     }
 
@@ -1057,7 +1059,7 @@ impl UiState {
 
             let title_y = row.y + ROW_PAD + line * 0.5;
             let ratio = t.progress_ratio();
-            let state = if t.total_bytes > 0 { format!("{:.0}%", ratio * 100.0) } else { status.to_string() };
+            let state = if t.total_bytes > 0 && ratio < 1.0 { format!("{:.1}%", ratio * 100.0) } else if t.total_bytes > 0 { "100%".to_string() } else { status.to_string() };
             let state_w = cr.measure_text(&state, m.small, false).0;
             cr.draw_text_vcentered(&state, right - state_w, title_y, m.small, theme.dim, false, None);
             cr.fill_rounded_rect(x, title_y - 3.5, 7.0, 7.0, 3.5, color);
@@ -1437,6 +1439,10 @@ impl UiState {
                 (b.x + b.w - mw, b.y + b.h + 4.0, (b.x + b.w, b.y + b.h + 4.0))
             }
         };
+        // All of it is to be reached in a low window as well.
+        let count = entries.iter().filter(|e| matches!(e, MenuEntry::Item { .. })).count().max(1) as f64;
+        let over = (y + mh + 8.0 - h).max(0.0);
+        let (item_h, mh) = (item_h - over / count, mh - over);
         let rect = Rect::new(x.max(8.0), y, mw, mh);
         Some(MenuLayout {
             rect,
@@ -1616,13 +1622,17 @@ impl UiState {
                 self.button(cr, Rect::new(r.x + r.w + 8.0, r.y, browse_w, field_h), "浏览", Look::Plain, HitAction::ModalBrowseDir, theme);
 
                 let half = (wide - 8.0) * 0.5;
-                for (i, (field, icon)) in
-                    [(down_limit, Icon::Down), (up_limit, Icon::Up), (alt_down_limit, Icon::Down), (alt_up_limit, Icon::Up)].into_iter().enumerate()
+                // The hint is what an empty one counts as.
+                for (i, (field, icon, hint)) in
+                    [(down_limit, Icon::Down, "0"), (up_limit, Icon::Up, "0"), (alt_down_limit, Icon::Down, "512"), (alt_up_limit, Icon::Up, "128")]
+                        .into_iter()
+                        .enumerate()
                 {
                     let r = Rect::new(x + (i % 2) as f64 * (half + 8.0), y(1 + i / 2), half, field_h);
-                    let after = if field.value.trim().parse::<u32>().unwrap_or(0) == 0 { "不限" } else { "KB/s" };
+                    let value = field.value.trim().parse::<u32>().unwrap_or(if hint == "0" { 0 } else { 1 });
+                    let after = if value == 0 { "不限" } else { "KB/s" };
                     self.push_hit(r, HitAction::ModalFocus(i + 1), CursorShape::Text);
-                    draw_field(cr, r, m.item, field, *focus == i + 1, &FieldLook { hint: "0", icon: Some(icon), keep: 0.0, after }, theme);
+                    draw_field(cr, r, m.item, field, *focus == i + 1, &FieldLook { hint, icon: Some(icon), keep: 0.0, after }, theme);
                 }
 
                 let choices = [(CloseAction::Ask, "每次询问"), (CloseAction::MinimizeToTray, "最小化到托盘"), (CloseAction::Quit, "直接退出")];

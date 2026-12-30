@@ -774,8 +774,9 @@ impl Context {
         let buf = c.bytes_mut();
         for row in y0..y1 {
             let py = row as f32 + 0.5;
-            // Between its corners all of a row is hidden.
+            // Between the corners a row is the same all along, and hidden where what floats is.
             let level = py > y + r && py < y + h - r;
+            let flat = (x + r + 1.0).ceil() as usize..(x + w - r - 1.0).max(0.0) as usize;
             let mut col = x0;
             while col < x1 {
                 let px = col as f32 + 0.5;
@@ -783,16 +784,18 @@ impl Context {
                     col = ((x + w - 1.0) as usize).max(col + 1);
                     continue;
                 }
-                let k = (0.5 - away(px, py, drop) / blur * 0.5).clamp(0.0, 1.0);
-                if k > 0.0 && away(px, py, 0.0) > -2.0 {
-                    let a = (k * k * (3.0 - 2.0 * k) * strength).round() as u32;
-                    let i = row * stride + col * 4;
-                    for b in &mut buf[i..i + 3] {
-                        *b = ((*b as u32 * (255 - a) + 127) / 255) as u8;
+                let end = if flat.contains(&col) { flat.end.min(x1) } else { col + 1 };
+                let k = if away(px, py, 0.0) > -2.0 { (0.5 - away(px, py, drop) / blur * 0.5).clamp(0.0, 1.0) } else { 0.0 };
+                let a = (k * k * (3.0 - 2.0 * k) * strength).round() as u32;
+                if a > 0 {
+                    for px in buf[row * stride + col * 4..row * stride + end * 4].chunks_exact_mut(4) {
+                        for b in &mut px[..3] {
+                            *b = ((*b as u32 * (255 - a) + 127) / 255) as u8;
+                        }
+                        px[3] = ((255 * a + px[3] as u32 * (255 - a) + 127) / 255) as u8;
                     }
-                    buf[i + 3] = ((255 * a + buf[i + 3] as u32 * (255 - a) + 127) / 255) as u8;
                 }
-                col += 1;
+                col = end;
             }
         }
     }

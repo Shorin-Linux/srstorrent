@@ -197,6 +197,7 @@ fn main() {
                     if window.is_none() {
                         if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
+                            ask_desktop(desktop);
                         }
                     }
                     dirty = true;
@@ -219,6 +220,7 @@ fn main() {
                     if window.is_none() {
                         if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                             window = Some(w);
+                            ask_desktop(desktop);
                         }
                     }
                     dirty = true;
@@ -237,6 +239,7 @@ fn main() {
                         window = None;
                     } else if let Ok(w) = WaylandWindow::connect("种子下载器", "srstorrent", cfg.window_width, cfg.window_height) {
                         window = Some(w);
+                        ask_desktop(desktop);
                         dirty = true;
                     }
                 }
@@ -284,6 +287,11 @@ fn main() {
             && !snap.torrents.iter().any(|t| t.id == sel)
         {
             ui.selected_id = None;
+        }
+        if let Some(menu) = &ui.context_menu
+            && !snap.torrents.iter().any(|t| t.id == menu.torrent_id)
+        {
+            ui.context_menu = None;
         }
 
         if let Some(win) = window.as_mut() {
@@ -435,6 +443,10 @@ fn main() {
                             &mut running,
                             &mut hide_window,
                         );
+                        if ui.modal.is_some() {
+                            ui.context_menu = None;
+                            ui.main_menu_open = false;
+                        }
                         win.set_ime(ui.has_text_focus(), None);
                         dirty = true;
                     }

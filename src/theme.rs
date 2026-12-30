@@ -50,7 +50,7 @@ pub struct Theme {
 impl Theme {
     pub fn load(look: &LookConfig, desktop: &Desktop) -> Self {
         let paths = gtk_css_paths();
-        let stamp = stamps(&paths);
+        let stamp = stamps();
         let mut defs = HashMap::new();
         let mut visited = HashSet::new();
         for p in &paths {
@@ -109,7 +109,7 @@ impl Theme {
 
     /// Whether the files the colours come from aren't as they were.
     pub fn is_stale(&self) -> bool {
-        stamps(&gtk_css_paths()) != self.stamp
+        stamps() != self.stamp
     }
 }
 
@@ -132,8 +132,10 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-fn stamps(paths: &[PathBuf]) -> Vec<Option<SystemTime>> {
-    paths.iter().map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect()
+/// When the colours changed last, and GTK's settings with the font.
+fn stamps() -> Vec<Option<SystemTime>> {
+    let settings = ["gtk-3.0", "gtk-4.0"].map(|d| config_root().join(d).join("settings.ini"));
+    gtk_css_paths().iter().chain(&settings).map(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok())).collect()
 }
 
 pub fn config_root() -> PathBuf {

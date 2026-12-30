@@ -36,6 +36,7 @@ pub struct AppConfig {
     pub window_height: u32,
     pub show_inspector: bool,
     /// Corners, spacing, text size and motion.
+    #[serde(deserialize_with = "crate::look::lenient")]
     pub look: crate::look::LookConfig,
 }
 
@@ -84,7 +85,13 @@ impl AppConfig {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        serde_json::from_str(&text).unwrap_or_else(|e| {
+            // It's written anew when the program ends, so what was there is kept.
+            let kept = config_dir.join("config.json.bad");
+            let _ = std::fs::copy(&path, &kept);
+            eprintln!("{}: {e}，已使用默认设置，原文件另存为 {}", path.display(), kept.display());
+            Self::default()
+        })
     }
 
     pub fn save(&self, config_dir: &Path) {

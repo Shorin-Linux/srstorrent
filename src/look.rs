@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// `look` in config.json. Everything else about sizes follows from these.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct LookConfig {
     /// Corners of menus and dialogs, in points. What's inside of them has smaller ones.
     pub radius: f64,
@@ -24,6 +23,20 @@ impl Default for LookConfig {
     fn default() -> Self {
         Self { radius: 16.0, smoothing: 0.45, density: 0.0, font_size: None, motion: 1.0 }
     }
+}
+
+/// People write this by hand, and one mistake in it shouldn't cost them all their settings.
+pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LookConfig, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let get = |key: &str| v.get(key).and_then(|n| n.as_f64());
+    let d = LookConfig::default();
+    Ok(LookConfig {
+        radius: get("radius").unwrap_or(d.radius),
+        smoothing: get("smoothing").unwrap_or(d.smoothing),
+        density: get("density").unwrap_or(d.density),
+        font_size: get("font_size"),
+        motion: get("motion").unwrap_or(d.motion),
+    })
 }
 
 /// Ready to draw with.
@@ -46,7 +59,7 @@ impl Metrics {
     pub fn new(c: &LookConfig, desktop: &Desktop) -> Self {
         let within = |v: f64, low: f64, high: f64, or: f64| if v.is_finite() { v.clamp(low, high) } else { or };
         let r = within(c.radius, 0.0, 40.0, 16.0);
-        let size = within(c.font_size.unwrap_or(desktop.font_size), 8.0, 40.0, 14.0);
+        let size = within(c.font_size.unwrap_or(desktop.font_size), 8.0, 24.0, 14.0);
         let inside = |by: f64| (r - by).max(r * 0.5);
         Self {
             size,
@@ -57,7 +70,7 @@ impl Metrics {
             item: inside(6.0),
             smoothing: within(c.smoothing, 0.0, 1.0, 0.45),
             motion: if desktop.motion { within(c.motion, 0.0, 10.0, 1.0) as f32 } else { 0.0 },
-            density: within(c.density, -8.0, 24.0, 0.0),
+            density: within(c.density, -8.0, 12.0, 0.0),
         }
     }
 
@@ -193,7 +206,13 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_still_works() {
-        let c: LookConfig = serde_json::from_str(r#"{"radius": 12}"#).unwrap();
-        assert_eq!(c, LookConfig { radius: 12.0, ..LookConfig::default() });
+        let of = |s: &str| serde_json::from_str::<crate::config::AppConfig>(s).unwrap();
+        assert_eq!(of(r#"{"listen_port": 7}"#).look, LookConfig::default());
+        // One mistake costs neither the rest of it nor the other settings.
+        let c = of(r#"{"listen_port": 7, "look": {"radius": 12, "density": "3", "motion": null}}"#);
+        assert_eq!((c.listen_port, c.look), (7, LookConfig { radius: 12.0, ..LookConfig::default() }));
+        assert_eq!(of(r#"{"look": null}"#).look, LookConfig::default());
+        let again = serde_json::to_string(&c).unwrap();
+        assert_eq!(of(&again).look, c.look);
     }
 }
