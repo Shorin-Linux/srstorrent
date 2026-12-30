@@ -23,11 +23,6 @@ pub struct AppConfig {
     pub download_limit_kib: u32,
     /// Upload speed limit in KiB/s (0 = unlimited).
     pub upload_limit_kib: u32,
-    /// Turtle mode (Alt Speed) download limit in KiB/s.
-    pub alt_download_limit_kib: u32,
-    /// Turtle mode (Alt Speed) upload limit in KiB/s.
-    pub alt_upload_limit_kib: u32,
-    pub alt_speed_enabled: bool,
     pub listen_port: u16,
     pub enable_dht: bool,
     pub enable_upnp: bool,
@@ -46,9 +41,6 @@ impl Default for AppConfig {
             download_dir: default_download_dir(),
             download_limit_kib: 0,
             upload_limit_kib: 0,
-            alt_download_limit_kib: 512,
-            alt_upload_limit_kib: 128,
-            alt_speed_enabled: false,
             listen_port: 0,
             enable_dht: true,
             enable_upnp: true,
@@ -62,22 +54,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn effective_download_bps(&self) -> Option<std::num::NonZeroU32> {
-        let kib = if self.alt_speed_enabled {
-            self.alt_download_limit_kib
-        } else {
-            self.download_limit_kib
-        };
-        std::num::NonZeroU32::new(kib.saturating_mul(1024))
+    pub fn download_bps(&self) -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.download_limit_kib.saturating_mul(1024))
     }
 
-    pub fn effective_upload_bps(&self) -> Option<std::num::NonZeroU32> {
-        let kib = if self.alt_speed_enabled {
-            self.alt_upload_limit_kib
-        } else {
-            self.upload_limit_kib
-        };
-        std::num::NonZeroU32::new(kib.saturating_mul(1024))
+    pub fn upload_bps(&self) -> Option<std::num::NonZeroU32> {
+        std::num::NonZeroU32::new(self.upload_limit_kib.saturating_mul(1024))
     }
 
     pub fn load(config_dir: &Path) -> Self {
@@ -236,13 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn effective_limits_respect_alt_mode() {
-        let mut cfg = AppConfig::default();
-        cfg.download_limit_kib = 0;
-        cfg.alt_download_limit_kib = 500;
-        assert_eq!(cfg.effective_download_bps(), None);
-        cfg.alt_speed_enabled = true;
-        assert_eq!(cfg.effective_download_bps().map(|n| n.get()), Some(500 * 1024));
+    fn no_limit_is_zero_and_older_settings_still_load() {
+        let text = r#"{"download_limit_kib":500,"alt_download_limit_kib":512,"alt_speed_enabled":true}"#;
+        let cfg: AppConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(cfg.download_bps().map(|n| n.get()), Some(500 * 1024));
+        assert_eq!(cfg.upload_bps(), None);
     }
 }
 

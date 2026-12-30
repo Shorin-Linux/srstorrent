@@ -652,19 +652,6 @@ fn handle_left_click(
         HitAction::SelectAllTorrentFiles(torrent_id) => {
             engine.send(EngineCommand::SelectAllFiles { id: torrent_id });
         }
-        HitAction::ToggleAltSpeed => {
-            cfg.alt_speed_enabled = !cfg.alt_speed_enabled;
-            cfg.save(cfg_dir);
-            engine.send(EngineCommand::SetRateLimits {
-                download_bps: cfg.effective_download_bps(),
-                upload_bps: cfg.effective_upload_bps(),
-            });
-            ui.set_toast(if cfg.alt_speed_enabled {
-                format!("已开启限速模式 (↓ {} KB/s)", cfg.alt_download_limit_kib)
-            } else {
-                "已关闭限速模式".into()
-            });
-        }
         HitAction::ContextAction(idx) => {
             ui.context_menu = None;
             let what = ui.chosen(snap);
@@ -689,17 +676,6 @@ fn handle_left_click(
             }
             if let Some(Modal::Add { focus, .. } | Modal::Settings { focus, .. }) = ui.modal.as_mut() {
                 *focus = f;
-            }
-        }
-        HitAction::ModalPasteTarget => {
-            if let Some(Modal::Add { target, .. }) = ui.modal.as_mut()
-                && let Some(clip) = win.read_clipboard()
-            {
-                target.value = clip;
-                target.preedit.clear();
-                if let Some((seq, t)) = ui.trigger_add_preview() {
-                    engine.send(EngineCommand::Inspect { seq, target: t });
-                }
             }
         }
         HitAction::ModalBrowseFile => {
@@ -928,8 +904,6 @@ fn confirm_modal(
             download_dir,
             down_limit,
             up_limit,
-            alt_down_limit,
-            alt_up_limit,
             close_action,
             ..
         } => {
@@ -939,13 +913,11 @@ fn confirm_modal(
             }
             cfg.download_limit_kib = down_limit.value.trim().parse().unwrap_or(0);
             cfg.upload_limit_kib = up_limit.value.trim().parse().unwrap_or(0);
-            cfg.alt_download_limit_kib = alt_down_limit.value.trim().parse().unwrap_or(512);
-            cfg.alt_upload_limit_kib = alt_up_limit.value.trim().parse().unwrap_or(128);
             cfg.close_action = close_action;
             cfg.save(cfg_dir);
             engine.send(EngineCommand::SetRateLimits {
-                download_bps: cfg.effective_download_bps(),
-                upload_bps: cfg.effective_upload_bps(),
+                download_bps: cfg.download_bps(),
+                upload_bps: cfg.upload_bps(),
             });
             ui.set_toast("已保存");
         }
@@ -1012,7 +984,7 @@ fn handle_key(
             }
             match ui.modal.as_mut() {
                 Some(Modal::Add { focus, .. }) => *focus = (*focus + 1) % 2,
-                Some(Modal::Settings { focus, .. }) => *focus = (*focus + 1) % 5,
+                Some(Modal::Settings { focus, .. }) => *focus = (*focus + 1) % 3,
                 _ => {}
             }
             return;
@@ -1188,16 +1160,12 @@ fn active_modal_field(modal: Option<&mut Modal>) -> Option<&mut ui::TextField> {
             download_dir,
             down_limit,
             up_limit,
-            alt_down_limit,
-            alt_up_limit,
             focus,
             ..
         } => match *focus {
             0 => Some(download_dir),
             1 => Some(down_limit),
             2 => Some(up_limit),
-            3 => Some(alt_down_limit),
-            4 => Some(alt_up_limit),
             _ => None,
         },
         _ => None,

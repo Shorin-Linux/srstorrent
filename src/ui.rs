@@ -176,10 +176,8 @@ pub enum Modal {
         download_dir: TextField,
         down_limit: TextField,
         up_limit: TextField,
-        alt_down_limit: TextField,
-        alt_up_limit: TextField,
         close_action: CloseAction,
-        focus: usize, // 0..=4
+        focus: usize, // 0..=2
     },
     Shortcuts,
     About,
@@ -232,11 +230,9 @@ pub enum HitAction {
     ToggleDirFiles { torrent_id: usize, file_indices: Vec<usize> },
     InspectorToggleDir { torrent_id: usize, dir_key: String },
     SelectAllTorrentFiles(usize),
-    ToggleAltSpeed,
     ContextAction(usize),
     ModalFocus(usize),
     ModalBrowseFile,
-    ModalPasteTarget,
     ModalBrowseDir,
     ModalTogglePreviewFile(usize),
     ModalTogglePreviewDir(Vec<usize>),
@@ -892,8 +888,6 @@ impl UiState {
             download_dir: TextField::new(cfg.download_dir.to_string_lossy().into_owned()),
             down_limit: TextField::new(cfg.download_limit_kib.to_string()),
             up_limit: TextField::new(cfg.upload_limit_kib.to_string()),
-            alt_down_limit: TextField::new(cfg.alt_download_limit_kib.to_string()),
-            alt_up_limit: TextField::new(cfg.alt_upload_limit_kib.to_string()),
             close_action: cfg.close_action,
             focus: 0,
         });
@@ -923,7 +917,7 @@ impl UiState {
             ease_in_cubic(self.inspector_t)
         };
         let top = header_h(theme);
-        let show_status = !snap.torrents.is_empty() || cfg.alt_speed_enabled || self.active_toast().is_some();
+        let show_status = !snap.torrents.is_empty() || self.active_toast().is_some();
         let bottom = if show_status { h - status_h(theme) } else { h - PAD };
         let room = (bottom - top).max(0.0);
         // The details come up from below, with a gap to the list.
@@ -1198,8 +1192,9 @@ impl UiState {
                 1.0 => String::new(),
                 _ => format!("{:.1}%", ratio * 100.0),
             };
-            let state_w = if state.is_empty() { 0.0 } else { cr.measure_text(&state, m.small, false).0 + 12.0 };
-            cr.draw_text_vcentered(&state, right + 12.0 - state_w, title_y, m.small, theme.dim, false, None);
+            let state_w = if state.is_empty() { 0.0 } else { cr.measure_text(&state, m.size, false).0 + 12.0 };
+            // In line with the ring and the buttons.
+            cr.draw_text_vcentered(&state, right + 12.0 - state_w, row.y + row_h * 0.5, m.size, theme.dim, false, None);
             cr.draw_text_vcentered(&t.name, left, title_y, m.size, theme.text, false, Some((right - state_w - left).max(40.0)));
 
             let size = if t.total_bytes > 0 {
@@ -1217,7 +1212,7 @@ impl UiState {
             };
             let about_color = if t.phase == TorrentPhase::Error { theme.danger } else { theme.dim };
             let about_y = title_y + line * 0.5 + 4.0 + small_line * 0.5;
-            cr.draw_text_vcentered(&about, left, about_y, m.small, about_color, false, Some((right - left).max(40.0)));
+            cr.draw_text_vcentered(&about, left, about_y, m.small, about_color, false, Some((right - state_w - left).max(40.0)));
 
             // Before its buttons, which go first where they are.
             if let Some(r) = row.within(area) {
@@ -1505,28 +1500,19 @@ impl UiState {
             cr.draw_text_vcentered(&count, left, mid, m.small, theme.dim, false, None);
         }
 
-        if snap.torrents.is_empty() && !cfg.alt_speed_enabled {
+        if snap.torrents.is_empty() {
             return;
         }
         let speed = format!("↓ {}   ↑ {}", format_speed(snap.total_down_bps), format_speed(snap.total_up_bps));
         let x = w - PAD - 12.0 - cr.measure_text(&speed, m.small, false).0;
         cr.draw_text_vcentered(&speed, x, mid, m.small, theme.dim, false, None);
-        if cfg.alt_speed_enabled {
-            let label = "已限速";
-            let high = m.line(m.small) + 5.0;
-            let wide = cr.measure_text(label, m.small, false).0 + 16.0;
-            let r = Rect::new(x - 12.0 - wide, mid - high * 0.5, wide, high);
-            cr.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0, if self.hot(r) { theme.hover } else { theme.field });
-            cr.draw_text_centered(label, r.x + r.w * 0.5, mid, m.small, theme.text, false);
-            self.push_hit(r, HitAction::ToggleAltSpeed, CursorShape::Pointer);
-        }
     }
 
     /// Where a menu is and what's in it. None once what it was about is gone.
     #[allow(clippy::too_many_arguments)]
     fn lay_menu(&self, cr: &Context, w: f64, h: f64, theme: &Theme, cfg: &AppConfig, snap: &EngineSnapshot, menu: &OpenMenu) -> Option<MenuLayout> {
         let m = &theme.m;
-        let item = |icon, label, hint, action| MenuEntry::Item { icon, label, hint, action, ticked: false, danger: false };
+        let item = |icon, label, hint, action| MenuEntry::Item { icon, label, hint, action, danger: false };
         let entries = match menu {
             OpenMenu::Context(_) => {
                 let what = self.chosen(snap);
@@ -1543,7 +1529,7 @@ impl UiState {
                     v.push(item(Icon::Select, "选择下载文件", "", act(3)));
                 }
                 v.push(MenuEntry::Line);
-                v.push(MenuEntry::Item { icon: Icon::Trash, label: "移除任务…", hint: "Delete", action: act(4), ticked: false, danger: true });
+                v.push(MenuEntry::Item { icon: Icon::Trash, label: "移除任务…", hint: "Delete", action: act(4), danger: true });
                 v
             }
             OpenMenu::Main => {
@@ -1552,7 +1538,6 @@ impl UiState {
                     v.push(item(Icon::Play, "全部继续", "", HitAction::MainMenuResumeAll));
                     v.push(item(Icon::Pause, "全部暂停", "", HitAction::MainMenuPauseAll));
                 }
-                v.push(MenuEntry::Item { icon: Icon::Speed, label: "限速模式", hint: "", action: HitAction::ToggleAltSpeed, ticked: cfg.alt_speed_enabled, danger: false });
                 v.push(MenuEntry::Line);
                 v.push(item(Icon::Settings, "设置", "Ctrl+,", HitAction::OpenSettings));
                 v.push(item(Icon::Keyboard, "快捷键", "F1", HitAction::OpenShortcuts));
@@ -1606,7 +1591,7 @@ impl UiState {
         let radius = m.nested(m.outer, MENU_PAD);
         let mut y = r.y + MENU_PAD;
         for e in &menu.entries {
-            let MenuEntry::Item { icon, label, hint, action, ticked, danger } = e else {
+            let MenuEntry::Item { icon, label, hint, action, danger } = e else {
                 cr.fill_rect(r.x + MENU_PAD + 10.0, y + 4.0, r.w - (MENU_PAD + 10.0) * 2.0, 1.0, theme.rule);
                 y += MENU_LINE;
                 continue;
@@ -1619,10 +1604,7 @@ impl UiState {
             let color = if *danger { theme.danger } else { theme.text };
             icons::draw(cr, *icon, i.x + 18.0, cy, 16.0, color);
             let mut right = i.x + i.w - 10.0;
-            if *ticked {
-                icons::draw(cr, Icon::Tick, right - 8.0, cy, 16.0, theme.accent);
-                right -= 24.0;
-            } else if !hint.is_empty() {
+            if !hint.is_empty() {
                 let hint_w = cr.measure_text(hint, m.small, false).0;
                 cr.draw_text_vcentered(hint, right - hint_w, cy, m.small, theme.dim, false, None);
                 right -= hint_w + 8.0;
@@ -1669,12 +1651,10 @@ impl UiState {
                 let d = self.dialog(cr, w, h, 580.0, fixed + more, "添加任务", theme);
                 let mut y = d.y;
 
-                let (paste_w, pick_w) = (button_w(cr, "粘贴", theme), button_w(cr, "文件", theme));
-                let r = Rect::new(d.x, y, d.w - paste_w - pick_w - 16.0, field_h);
+                let pick_w = button_w(cr, "文件", theme);
+                let r = Rect::new(d.x, y, d.w - pick_w - 8.0, field_h);
                 self.push_hit(r, HitAction::ModalFocus(0), CursorShape::Text);
                 draw_field(cr, r, m.item, target, *focus == 0, &FieldLook { hint: "磁力链接或种子文件", ..FieldLook::default() }, theme);
-                let r = Rect::new(r.x + r.w + 8.0, y, paste_w, field_h);
-                self.button(cr, r, "粘贴", Look::Plain, HitAction::ModalPasteTarget, theme);
                 self.button(cr, Rect::new(r.x + r.w + 8.0, y, pick_w, field_h), "文件", Look::Plain, HitAction::ModalBrowseFile, theme);
                 y += field_h + GAP;
 
@@ -1752,10 +1732,10 @@ impl UiState {
                     theme,
                 );
             }
-            Modal::Settings { download_dir, down_limit, up_limit, alt_down_limit, alt_up_limit, close_action, focus } => {
+            Modal::Settings { download_dir, down_limit, up_limit, close_action, focus } => {
                 const BETWEEN: f64 = 8.0;
-                let d = self.dialog(cr, w, h, 540.0, field_h * 4.0 + BETWEEN * 3.0, "设置", theme);
-                let labels = ["下载目录", "限速", "限速模式", "关闭窗口时"];
+                let d = self.dialog(cr, w, h, 540.0, field_h * 3.0 + BETWEEN * 2.0, "设置", theme);
+                let labels = ["下载目录", "限速", "关闭窗口时"];
                 let label_w = labels.iter().map(|l| cr.measure_text(l, m.size, false).0).fold(0.0, f64::max) + 18.0;
                 let y = |i: usize| d.y + i as f64 * (field_h + BETWEEN);
                 for (i, l) in labels.iter().enumerate() {
@@ -1770,17 +1750,11 @@ impl UiState {
                 self.button(cr, Rect::new(r.x + r.w + 8.0, r.y, browse_w, field_h), "浏览", Look::Plain, HitAction::ModalBrowseDir, theme);
 
                 let half = (wide - 8.0) * 0.5;
-                // The hint is what an empty one counts as.
-                for (i, (field, icon, hint)) in
-                    [(down_limit, Icon::Down, "0"), (up_limit, Icon::Up, "0"), (alt_down_limit, Icon::Down, "512"), (alt_up_limit, Icon::Up, "128")]
-                        .into_iter()
-                        .enumerate()
-                {
-                    let r = Rect::new(x + (i % 2) as f64 * (half + 8.0), y(1 + i / 2), half, field_h);
-                    let value = field.value.trim().parse::<u32>().unwrap_or(if hint == "0" { 0 } else { 1 });
-                    let after = if value == 0 { "不限" } else { "KB/s" };
+                for (i, (field, icon)) in [(down_limit, Icon::Down), (up_limit, Icon::Up)].into_iter().enumerate() {
+                    let r = Rect::new(x + i as f64 * (half + 8.0), y(1), half, field_h);
+                    let after = if field.value.trim().parse::<u32>().unwrap_or(0) == 0 { "不限" } else { "KB/s" };
                     self.push_hit(r, HitAction::ModalFocus(i + 1), CursorShape::Text);
-                    draw_field(cr, r, m.item, field, *focus == i + 1, &FieldLook { hint, icon: Some(icon), keep: 0.0, after }, theme);
+                    draw_field(cr, r, m.item, field, *focus == i + 1, &FieldLook { hint: "0", icon: Some(icon), keep: 0.0, after }, theme);
                 }
 
                 let choices = [(CloseAction::Ask, "每次询问"), (CloseAction::MinimizeToTray, "最小化到托盘"), (CloseAction::Quit, "直接退出")];
@@ -1789,7 +1763,7 @@ impl UiState {
                 let spare = ((wide - 16.0 - words.iter().sum::<f64>()) / 3.0).max(0.0);
                 let mut at = x;
                 for ((action, label), word) in choices.into_iter().zip(words) {
-                    let r = Rect::new(at, y(3), word + spare, field_h);
+                    let r = Rect::new(at, y(2), word + spare, field_h);
                     let look = if *close_action == action { Look::Main } else { Look::Plain };
                     self.button(cr, r, label, look, HitAction::ModalSetCloseAction(action), theme);
                     at += r.w + 8.0;
@@ -1963,7 +1937,7 @@ struct MenuLayout {
 }
 
 enum MenuEntry {
-    Item { icon: Icon, label: &'static str, hint: &'static str, action: HitAction, ticked: bool, danger: bool },
+    Item { icon: Icon, label: &'static str, hint: &'static str, action: HitAction, danger: bool },
     Line,
 }
 

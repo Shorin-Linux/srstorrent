@@ -216,8 +216,8 @@ impl EngineHandle {
                             ..Default::default()
                         }),
                         ratelimits: LimitsConfig {
-                            download_bps: cfg_clone.effective_download_bps(),
-                            upload_bps: cfg_clone.effective_upload_bps(),
+                            download_bps: cfg_clone.download_bps(),
+                            upload_bps: cfg_clone.upload_bps(),
                         },
                         runtime_worker_threads: Some(2),
                         ..Default::default()

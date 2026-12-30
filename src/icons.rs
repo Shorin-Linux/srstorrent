@@ -18,7 +18,6 @@ pub enum Icon {
     Info,
     Settings,
     Keyboard,
-    Speed,
     Quit,
     Down,
     Up,
@@ -152,10 +151,6 @@ pub fn draw(cr: &Context, icon: Icon, cx: f64, cy: f64, size: f64, color: Rgba) 
                 trace(&[(x, 6.4), (x + 0.05, 6.4)]);
             }
             trace(&[(5.4, 9.7), (10.6, 9.7)]);
-        }
-        Icon::Speed => {
-            ring(8.0, 9.4, 6.6, std::f64::consts::PI * 0.88, std::f64::consts::PI * 2.12);
-            trace(&[(8.0, 9.6), (11.0, 6.0)]);
         }
         Icon::Quit => {
             ring(8.0, 8.8, 5.8, tau * -0.14, tau * 0.64);
