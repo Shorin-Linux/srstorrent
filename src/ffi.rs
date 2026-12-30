@@ -377,6 +377,23 @@ impl Canvas {
         }
     }
 
+    /// Whether some of this path has to be cut off, for which the mask is then ready. None if all of it would be.
+    fn clips(&mut self, path: &Path, tf: Transform, around: f32) -> Option<bool> {
+        let Some((x0, y0, x1, y1)) = self.state.clip else { return Some(false) };
+        if let Some(b) = path.bounds().transform(tf) {
+            let around = around + 1.0;
+            let (l, t, r, b) = (b.left() - around, b.top() - around, b.right() + around, b.bottom() + around);
+            let (x0, y0, x1, y1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+            if r <= x0 || l >= x1 || b <= y0 || t >= y1 {
+                return None;
+            }
+            if l >= x0 && t >= y0 && r <= x1 && b <= y1 {
+                return Some(false);
+            }
+        }
+        Some(self.ensure_clip_mask().is_some())
+    }
+
     fn transform(&self) -> Transform {
         Transform::from_scale(self.state.scale, self.state.scale)
             .post_translate(-self.origin.0 as f32, -self.origin.1 as f32)
@@ -389,10 +406,7 @@ impl Canvas {
         }
         let paint = Self::skia_paint(col);
         let tf = self.transform();
-        let _ = self.ensure_clip_mask();
-        let has_clip = self.state.clip.is_some_and(|(x0, y0, x1, y1)| {
-            x0 > 0 || y0 > 0 || x1 < self.width as i32 || y1 < self.height as i32
-        });
+        let Some(has_clip) = self.clips(path, tf, 0.0) else { return };
         let w = self.width;
         let h = self.height;
         let len = (self.stride * self.height) as usize;
@@ -418,10 +432,7 @@ impl Canvas {
             stroke.line_join = LineJoin::Round;
         }
         let tf = self.transform();
-        let _ = self.ensure_clip_mask();
-        let has_clip = self.state.clip.is_some_and(|(x0, y0, x1, y1)| {
-            x0 > 0 || y0 > 0 || x1 < self.width as i32 || y1 < self.height as i32
-        });
+        let Some(has_clip) = self.clips(path, tf, stroke.width * self.state.scale) else { return };
         let w = self.width;
         let h = self.height;
         let len = (self.stride * self.height) as usize;
@@ -498,14 +509,7 @@ impl Canvas {
             pb.close();
             return;
         }
-        let reach = (1.0 + smooth) * r;
-        let n = ((reach * scale * 0.7).ceil() as usize).clamp(8, 48);
-        // From the top edge to the right one, as distances from the corner.
-        let e = 2.0 / superellipse_power(smooth);
-        let bend = |i: usize| {
-            let (sin, cos) = (i as f32 / n as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
-            (reach * (1.0 - sin.max(0.0).powf(e)), reach * (1.0 - cos.max(0.0).powf(e)))
-        };
+        let (n, bend) = Self::corner(r, smooth, scale);
         let (right, bottom) = (x + w, y + h);
         for i in 0..=n {
             let (a, b) = bend(i);
@@ -523,6 +527,39 @@ impl Canvas {
             let (a, b) = bend(i);
             pb.line_to(x + a, y + b);
         }
+        pb.close();
+    }
+
+    /// How many steps a corner takes from the top edge to the right one, and each as distances from where they'd meet.
+    fn corner(r: f32, smooth: f32, scale: f32) -> (usize, impl Fn(usize) -> (f32, f32)) {
+        let reach = (1.0 + smooth) * r;
+        let n = ((reach * scale * 0.7).ceil() as usize).clamp(8, 48);
+        let e = 2.0 / superellipse_power(smooth);
+        (n, move |i| {
+            let (sin, cos) = (i as f32 / n as f32 * std::f32::consts::FRAC_PI_2).sin_cos();
+            (reach * (1.0 - sin.max(0.0).powf(e)), reach * (1.0 - cos.max(0.0).powf(e)))
+        })
+    }
+
+    /// The top or the bottom of a rounded rectangle, at least as high as its corners reach.
+    #[allow(clippy::too_many_arguments)]
+    fn push_rounded_end(pb: &mut PathBuilder, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, scale: f32, top: bool) {
+        let half = (x1 - x0) * 0.5;
+        let r = r.min(half);
+        let smooth = SMOOTHING.get().min(half / r.max(0.01) - 1.0).max(0.0);
+        let (n, bend) = Self::corner(r, smooth, scale);
+        // From the edge that's square to the round one.
+        let (flat, round, way) = if top { (y1, y0, 1.0) } else { (y0, y1, -1.0) };
+        pb.move_to(x0, flat);
+        for i in (0..=n).rev() {
+            let (a, b) = bend(i);
+            pb.line_to(x0 + a, round + b * way);
+        }
+        for i in 0..=n {
+            let (a, b) = bend(i);
+            pb.line_to(x1 - a, round + b * way);
+        }
+        pb.line_to(x1, flat);
         pb.close();
     }
 
@@ -723,14 +760,35 @@ impl Context {
         let scale = c.state.scale;
         // Dots and thin bars would change their shape.
         let (x, y, w, h) = if w.min(h) >= 12.0 { c.snapped(x, y, w, h) } else { (x as f32, y as f32, w as f32, h as f32) };
+        // Between its corners a high one is a plain rectangle, which is quicker. The parts meet on whole pixels.
+        let end = ((r as f32 * (1.0 + SMOOTHING.get()) * scale).ceil() + 1.0) / scale;
+        let middle = h - end * 2.0;
+        let prev = c.state.color;
+        c.state.color = color;
+        if middle * scale >= 32.0 {
+            let (px0, py0) = ((x * scale).round(), (y * scale).round());
+            let (px1, py1) = (((x + w) * scale).round(), ((y + h) * scale).round());
+            let reach = (end * scale).round();
+            for top in [true, false] {
+                let (from, to) = if top { (py0, py0 + reach) } else { (py1 - reach, py1) };
+                let mut pb = PathBuilder::new();
+                Canvas::push_rounded_end(&mut pb, px0 / scale, from / scale, px1 / scale, to / scale, r as f32, scale, top);
+                if let Some(path) = pb.finish() {
+                    c.fill_path(&path);
+                }
+            }
+            c.state.color = prev;
+            drop(c);
+            let (y0, y1) = (((py0 + reach) / scale) as f64, ((py1 - reach) / scale) as f64);
+            self.fill_rect(x as f64, y0, w as f64, y1 - y0, color);
+            return;
+        }
         let mut pb = PathBuilder::new();
         Canvas::push_rounded_rect_subpath(&mut pb, x, y, w, h, r as f32, scale);
         if let Some(path) = pb.finish() {
-            let prev = c.state.color;
-            c.state.color = color;
             c.fill_path(&path);
-            c.state.color = prev;
         }
+        c.state.color = prev;
     }
 
     /// A line along the inside of a rounded rectangle's edge.
