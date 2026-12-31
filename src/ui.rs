@@ -224,6 +224,8 @@ pub enum ScrollTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub enum HitAction {
     None,
+    /// The header, wherever nothing else is.
+    MoveWindow,
     OpenAdd,
     ToggleMainMenu,
     OpenSettings,
@@ -1122,6 +1124,7 @@ impl UiState {
     }
 
     fn draw_header(&mut self, cr: &Context, w: f64, theme: &Theme, snap: &EngineSnapshot) {
+        self.push_hit(Rect::new(0.0, 0.0, w, header_h(theme)), HitAction::MoveWindow, CursorShape::Default);
         let m = &theme.m;
         let mid = header_h(theme) * 0.5;
         let (field_h, small_h) = (m.high(38.0), m.high(34.0));

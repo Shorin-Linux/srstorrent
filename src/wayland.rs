@@ -256,6 +256,8 @@ struct SeatEntry {
     data_device: Option<wl_data_device::WlDataDevice>,
     xkb: Xkb,
     enter_serial: u32,
+    /// The button that's held down: what a move of the window has to name.
+    press_serial: Option<u32>,
     pointer_inside: bool,
     current_cursor: Option<CursorShape>,
     ime_enabled: bool,
@@ -279,6 +281,7 @@ impl SeatEntry {
             data_device: None,
             xkb: Xkb::new(),
             enter_serial: 0,
+            press_serial: None,
             pointer_inside: false,
             current_cursor: None,
             ime_enabled: false,
@@ -545,6 +548,14 @@ impl WaylandWindow {
             self.queue.roundtrip(&mut self.state).ok()?;
         }
         self.state.foreign_handle.clone()
+    }
+
+    /// The window goes with the pointer until the button is let go. The compositor does the moving.
+    pub fn start_move(&mut self) {
+        let Some(toplevel) = self.state.xdg_toplevel.as_ref() else { return };
+        let Some((seat, serial)) = self.state.seats.iter().find_map(|s| Some((&s.seat, s.press_serial?))) else { return };
+        toplevel._move(seat, serial);
+        let _ = self.conn.flush();
     }
 
     pub fn set_cursor(&mut self, shape: CursorShape) {
@@ -1099,10 +1110,14 @@ impl Dispatch<wl_pointer::WlPointer, usize> for WlState {
                 });
             }
             wl_pointer::Event::Button {
+                serial,
                 button,
                 state: WEnum::Value(btn_state),
                 ..
             } => {
+                if let Some(entry) = state.seats.get_mut(idx) {
+                    entry.press_serial = (btn_state == wl_pointer::ButtonState::Pressed).then_some(serial);
+                }
                 let mods = state.seats.get(idx).map(|s| s.xkb.mods()).unwrap_or_default();
                 state.events.push(WlEvent::PointerButton {
                     mods,

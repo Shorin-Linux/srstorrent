@@ -575,6 +575,9 @@ fn handle_left_click(
 
     match hit.action {
         HitAction::None => {}
+        // A press that closes a menu does only that.
+        HitAction::MoveWindow if menu_was_open => {}
+        HitAction::MoveWindow => win.start_move(),
         HitAction::OpenAdd => {
             let clip = win.read_clipboard().filter(|s| s.starts_with("magnet:?"));
             if let Some((seq, target)) = ui.open_add_modal(&cfg.download_dir, clip) {
